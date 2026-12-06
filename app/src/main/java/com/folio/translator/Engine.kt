@@ -523,9 +523,92 @@ class Engine(
     }
 
     /**
-     * Photoshop Magic-Wand style bounded flood-fill cleaner:
-     * Spreads across the true bubble interior up to the black outline, erases ALL enclosed English ink
-     * (even lines outside Gemini's approximate box), protects outer borders/artwork, and returns the exact text bounds.
+     * Finds the largest text-friendly rectangle strictly inside `interior` with a guaranteed `margin`-pixel
+     * pure-paper cushion on all 4 sides and corners (so text can NEVER touch curved borders or artwork).
+     */
+    private fun findBestInscribedRect(
+        interior: BooleanArray,
+        sw: Int,
+        sh: Int,
+        margin: Int,
+        targetCx: Float,
+        targetCy: Float
+    ): RectF? {
+        val cols = sw + 1
+        val badSum = IntArray((sh + 1) * cols)
+        for (y in 0 until sh) {
+            var rowBad = 0
+            val srcRow = y * sw
+            val prevRow = y * cols
+            val curRow = (y + 1) * cols
+            for (x in 0 until sw) {
+                if (!interior[srcRow + x]) rowBad++
+                badSum[curRow + x + 1] = badSum[prevRow + x + 1] + rowBad
+            }
+        }
+
+        fun rectBad(x0: Int, y0: Int, x1: Int, y1: Int): Int {
+            return badSum[(y1 + 1) * cols + (x1 + 1)] -
+                badSum[y0 * cols + (x1 + 1)] -
+                badSum[(y1 + 1) * cols + x0] +
+                badSum[y0 * cols + x0]
+        }
+
+        val heights = IntArray(sw)
+        val stack = IntArray(sw + 1)
+        var bestScore = -1.0
+        var bestL = 0
+        var bestT = 0
+        var bestR = 0
+        var bestB = 0
+
+        for (y in 0 until sh) {
+            val ySafe = y >= margin && y < sh - margin
+            for (x in 0 until sw) {
+                val isSafe = ySafe && x >= margin && x < sw - margin &&
+                    rectBad(x - margin, y - margin, x + margin, y + margin) == 0
+                heights[x] = if (isSafe) heights[x] + 1 else 0
+            }
+
+            var top = 0
+            for (x in 0..sw) {
+                val curH = if (x == sw) 0 else heights[x]
+                while (top > 0 && heights[stack[top - 1]] > curH) {
+                    val h = heights[stack[--top]]
+                    val left = if (top == 0) 0 else stack[top - 1] + 1
+                    val right = x - 1
+                    val w = right - left + 1
+                    if (w >= 14 && h >= 12) {
+                        val topY = y - h + 1
+                        val cx = (left + right) * 0.5f
+                        val cy = (topY + y) * 0.5f
+                        val dist = abs(cx - targetCx) / sw + abs(cy - targetCy) / sh
+                        val area = w.toDouble() * h.toDouble()
+                        val ratio = maxOf(w.toDouble() / h, h.toDouble() / w)
+                        val ratioPenalty = if (ratio > 6.5) 0.45 else 1.0
+                        val score = area * ratioPenalty / (1.0 + dist * 0.9)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestL = left
+                            bestT = topY
+                            bestR = right
+                            bestB = y
+                        }
+                    }
+                }
+                stack[top++] = x
+            }
+        }
+
+        if (bestScore <= 0.0) return null
+        return RectF(bestL.toFloat(), bestT.toFloat(), (bestR + 1).toFloat(), (bestB + 1).toFloat())
+    }
+
+    /**
+     * Photoshop Magic-Wand bounded flood-fill cleaner + exact inscribed safe-box calculator:
+     * 1. Uses normalized elliptic Voronoi walls to separate chained/touching bubbles at their exact neck.
+     * 2. Flood-fills the bubble paper and erases 100% of enclosed English ink.
+     * 3. Computes the exact maximum inscribed rectangle strictly inside the cleaned bubble mask.
      */
     private fun smartCleanBubble(
         bmp: Bitmap,
@@ -566,21 +649,41 @@ class Engine(
             return (dr + dg + db) <= 95 && abs(lumOf(c) - bgLum) <= 48.0
         }
 
-        // Block other bubbles' interiors (excluding pixels inside our own rawRect) so chained bubbles stay separate
+        // Normalized elliptic Voronoi partition so chained/touching bubbles split cleanly at their neck
         val blocked = BooleanArray(totalPx)
+        val selfCx = rawRect.centerX()
+        val selfCy = rawRect.centerY()
+        val selfRx = (rw * 0.5f).coerceAtLeast(8f)
+        val selfRy = (rh * 0.5f).coerceAtLeast(8f)
+
         for (o in otherRects) {
-            if (o.right < sx0 || o.left > sx1 || o.bottom < sy0 || o.top > sy1) continue
-            val ox0 = (o.left.toInt() - sx0).coerceIn(0, sw - 1)
-            val oy0 = (o.top.toInt() - sy0).coerceIn(0, sh - 1)
-            val ox1 = (o.right.toInt() - sx0).coerceIn(0, sw - 1)
-            val oy1 = (o.bottom.toInt() - sy0).coerceIn(0, sh - 1)
+            val oCx = o.centerX()
+            val oCy = o.centerY()
+            val oRx = (o.width() * 0.5f).coerceAtLeast(8f)
+            val oRy = (o.height() * 0.5f).coerceAtLeast(8f)
+            val oPadX = oRx * 0.35f
+            val oPadY = oRy * 0.35f
+            if (o.right + oPadX < sx0 || o.left - oPadX > sx1 || o.bottom + oPadY < sy0 || o.top - oPadY > sy1) continue
+            val ox0 = ((o.left - oPadX).toInt() - sx0).coerceIn(0, sw - 1)
+            val oy0 = ((o.top - oPadY).toInt() - sy0).coerceIn(0, sh - 1)
+            val ox1 = ((o.right + oPadX).toInt() - sx0).coerceIn(0, sw - 1)
+            val oy1 = ((o.bottom + oPadY).toInt() - sy0).coerceIn(0, sh - 1)
             for (y in oy0..oy1) {
                 val py = (y + sy0).toFloat()
+                val dyS = (py - selfCy) / selfRy
+                val dyO = (py - oCy) / oRy
+                val dySSq = dyS * dyS
+                val dyOSq = dyO * dyO
                 val row = y * sw
                 for (x in ox0..ox1) {
                     val px = (x + sx0).toFloat()
-                    if (px >= rawRect.left && px <= rawRect.right && py >= rawRect.top && py <= rawRect.bottom) continue
-                    blocked[row + x] = true
+                    val dxO = (px - oCx) / oRx
+                    val dOtherSq = dxO * dxO + dyOSq
+                    if (dOtherSq < 1.35f) {
+                        val dxS = (px - selfCx) / selfRx
+                        val dSelfSq = dxS * dxS + dySSq
+                        if (dOtherSq < dSelfSq) blocked[row + x] = true
+                    }
                 }
             }
         }
@@ -608,8 +711,8 @@ class Engine(
             }
         }
 
-        seedFrom(0.15f)
-        if (tail < 12) seedFrom(0.02f)
+        seedFrom(0.18f)
+        if (tail < 12) seedFrom(0.03f)
 
         while (head < tail) {
             val cur = queue[head++]
@@ -649,7 +752,7 @@ class Engine(
             return fallbackClean(bmp, rawRect, bg, isRect)
         }
 
-        // Pass B: Flood-fill outside artwork & bubble borders from edges + blocked bubbles
+        // Pass B: Flood-fill outside artwork & bubble borders from edges + Voronoi walls
         val outside = BooleanArray(totalPx)
         head = 0
         tail = 0
@@ -684,10 +787,18 @@ class Engine(
         // Pass C: Erase all enclosed English text ink (!visitedBg && !outside) + 2px anti-aliasing halo
         val ink = BooleanArray(totalPx)
         var inkCount = 0
-        for (i in 0 until totalPx) {
-            if (!visitedBg[i] && !outside[i]) {
-                ink[i] = true
-                inkCount++
+        var sumIx = 0.0
+        var sumIy = 0.0
+        for (y in 0 until sh) {
+            val row = y * sw
+            for (x in 0 until sw) {
+                val idx = row + x
+                if (!visitedBg[idx] && !outside[idx]) {
+                    ink[idx] = true
+                    inkCount++
+                    sumIx += x
+                    sumIy += y
+                }
             }
         }
 
@@ -695,24 +806,11 @@ class Engine(
             return fallbackClean(bmp, rawRect, bg, isRect)
         }
 
-        var minIx = sw
-        var minIy = sh
-        var maxIx = -1
-        var maxIy = -1
-
         for (y in 0 until sh) {
             val row = y * sw
             for (x in 0 until sw) {
                 val idx = row + x
                 if (ink[idx]) {
-                    val hasNeighbor = (x > 0 && ink[idx - 1]) || (x + 1 < sw && ink[idx + 1]) ||
-                        (y > 0 && ink[idx - sw]) || (y + 1 < sh && ink[idx + sw])
-                    if (hasNeighbor) {
-                        if (x < minIx) minIx = x
-                        if (x > maxIx) maxIx = x
-                        if (y < minIy) minIy = y
-                        if (y > maxIy) maxIy = y
-                    }
                     val yMin = (y - 2).coerceAtLeast(0)
                     val yMax = (y + 2).coerceAtMost(sh - 1)
                     val xMin = (x - 2).coerceAtLeast(0)
@@ -730,20 +828,37 @@ class Engine(
 
         bmp.setPixels(pixels, 0, sw, sx0, sy0, sw, sh)
 
-        if (maxIx > minIx && maxIy > minIy) {
-            val inkL = (sx0 + minIx).toFloat()
-            val inkT = (sy0 + minIy).toFloat()
-            val inkR = (sx0 + maxIx).toFloat()
-            val inkB = (sy0 + maxIy).toFloat()
-            val pad = 4f
+        // Pass D: Exact maximum inscribed text box strictly inside this bubble's clean interior
+        val interior = BooleanArray(totalPx) { idx -> !outside[idx] && !blocked[idx] }
+        val targetCx = (sumIx / inkCount).toFloat()
+        val targetCy = (sumIy / inkCount).toFloat()
+        val primaryMargin = if (isRect) {
+            (minOf(rw, rh) * 0.035f).toInt().coerceIn(4, 10)
+        } else {
+            (minOf(rw, rh) * 0.055f).toInt().coerceIn(6, 14)
+        }
+
+        val bestLocal = findBestInscribedRect(interior, sw, sh, primaryMargin, targetCx, targetCy)
+            ?: findBestInscribedRect(interior, sw, sh, 3, targetCx, targetCy)
+            ?: findBestInscribedRect(interior, sw, sh, 1, targetCx, targetCy)
+
+        if (bestLocal != null) {
             return RectF(
-                (minOf(rawRect.left, inkL) - pad).coerceAtLeast(sx0.toFloat()),
-                (minOf(rawRect.top, inkT) - pad).coerceAtLeast(sy0.toFloat()),
-                (maxOf(rawRect.right, inkR) + pad).coerceAtMost(sx1.toFloat()),
-                (maxOf(rawRect.bottom, inkB) + pad).coerceAtMost(sy1.toFloat())
+                sx0 + bestLocal.left,
+                sy0 + bestLocal.top,
+                sx0 + bestLocal.right,
+                sy0 + bestLocal.bottom
             )
         }
-        return rawRect
+
+        // Safe conservative inset if inscribed search couldn't find a box
+        val inset = if (isRect) 0.06f else 0.16f
+        return RectF(
+            rawRect.left + rw * inset,
+            rawRect.top + rh * inset,
+            rawRect.right - rw * inset,
+            rawRect.bottom - rh * inset
+        )
     }
 
     private fun fallbackClean(bmp: Bitmap, rawRect: RectF, bg: Int, isRect: Boolean): RectF {
@@ -751,17 +866,21 @@ class Engine(
         val bh = bmp.height.toFloat()
         val rw = rawRect.width()
         val rh = rawRect.height()
-        val padX = if (isRect) rw * 0.05f + 4f else rw * 0.06f + 4f
-        val padY = if (isRect) rh * 0.06f + 4f else rh * 0.08f + 5f
+        val padX = if (isRect) rw * 0.04f + 3f else rw * 0.05f + 3f
+        val padY = if (isRect) rh * 0.05f + 3f else rh * 0.06f + 4f
         val rect = RectF(
             (rawRect.left - padX).coerceAtLeast(0f), (rawRect.top - padY).coerceAtLeast(0f),
             (rawRect.right + padX).coerceAtMost(bw), (rawRect.bottom + padY).coerceAtMost(bh)
         )
         val c = Canvas(bmp)
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg; style = Paint.Style.FILL }
-        val radius = if (isRect) 4f else minOf(rect.width(), rect.height()) * 0.25f
+        val radius = if (isRect) 4f else minOf(rect.width(), rect.height()) * 0.35f
         c.drawRoundRect(rect, radius, radius, fill)
-        return rect
+        // For fallback oval bubbles, inset the text box so corners never poke outside the rounded shape
+        if (isRect) return rect
+        val inX = rect.width() * 0.13f
+        val inY = rect.height() * 0.13f
+        return RectF(rect.left + inX, rect.top + inY, rect.right - inX, rect.bottom - inY)
     }
 
     private fun paintBubbles(bmp: Bitmap, bs: List<Bubble>) {
@@ -785,7 +904,7 @@ class Engine(
             prepared.add(PreparedBubble(rawRect, bg, textColor, text, b.isRect))
         }
 
-        // Step 2: Clean all bubbles via bounded flood-fill so ZERO original English remains
+        // Step 2: Clean all bubbles via bounded flood-fill & compute exact inscribed safe text rectangles
         for (i in prepared.indices) {
             val pb = prepared[i]
             val others = ArrayList<RectF>(prepared.size)
@@ -793,7 +912,7 @@ class Engine(
             pb.cleanRect = smartCleanBubble(bmp, pb.rawRect, pb.bg, pb.isRect, others)
         }
 
-        // Step 3: Typeset all translated dialogue on top
+        // Step 3: Typeset all translated dialogue strictly inside each bubble's safe inscribed box
         val c = Canvas(bmp)
         for (pb in prepared) {
             drawFit(c, pb.text, pb.cleanRect, pb.textColor, pb.isRect)
@@ -803,7 +922,7 @@ class Engine(
     private fun layoutOf(t: String, tp: TextPaint, w: Int): StaticLayout =
         StaticLayout.Builder.obtain(t, 0, t.length, tp, w)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setLineSpacing(0f, 1.0f)
+            .setLineSpacing(0f, 1.02f)
             .setIncludePad(false)
             .build()
 
@@ -812,15 +931,15 @@ class Engine(
             this.color = color
             typeface = if (p.lang.latin) comicTypeface else Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
-        val padFrac = if (isRect) 0.94f else 0.88f
+        val padFrac = if (isRect) 0.96f else 0.95f
         val availW = (r.width() * padFrac).toInt().coerceAtLeast(16)
         val availH = (r.height() * padFrac).coerceAtLeast(14f)
         val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
 
-        var lo = 7f
-        var hi = minOf(availH * 0.55f, 54f).coerceAtLeast(10f)
+        var lo = 5.5f
+        var hi = minOf(availH * 0.55f, 52f).coerceAtLeast(8f)
         var best = lo
-        repeat(10) {
+        repeat(12) {
             val mid = (lo + hi) / 2f
             tp.textSize = mid
             val maxWord = words.maxOfOrNull { tp.measureText(it) } ?: 0f
@@ -828,8 +947,13 @@ class Engine(
             if (fits) { best = mid; lo = mid } else hi = mid
         }
         tp.textSize = best
-        val lay = layoutOf(text, tp, availW)
+        var lay = layoutOf(text, tp, availW)
+        while (lay.height > availH && tp.textSize > 4f) {
+            tp.textSize -= 0.5f
+            lay = layoutOf(text, tp, availW)
+        }
         c.save()
+        c.clipRect(r)
         val dx = r.left + (r.width() - availW) / 2f
         val dy = r.top + ((r.height() - lay.height) / 2f).coerceAtLeast(0f)
         c.translate(dx, dy)
