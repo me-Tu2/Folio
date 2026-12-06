@@ -83,6 +83,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -124,7 +125,7 @@ class PdfReader(file: File, private val widthPx: Int) : Closeable {
     val count: Int = r.pageCount
     private val ratios: FloatArray
     @Volatile private var closed = false
-    private val cache = object : LruCache<Int, Bitmap>(72 * 1024 * 1024) {
+    private val cache = object : LruCache<Int, Bitmap>(96 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
     }
 
@@ -142,9 +143,10 @@ class PdfReader(file: File, private val widthPx: Int) : Closeable {
             check(!closed) { "closed" }
             val pg = r.openPage(i)
             try {
-                var w = widthPx
-                var h = (w * pg.height.toFloat() / pg.width).toInt().coerceAtLeast(1)
-                val cap = 14_000_000L
+                val isWide = pg.width > pg.height * 1.1f
+                var w = if (isWide) maxOf(widthPx, 2400) else maxOf(widthPx, 1900)
+                var h = (w * pg.height.toFloat() / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+                val cap = 6_500_000L
                 if (w.toLong() * h > cap) {
                     val s = Math.sqrt(cap.toDouble() / (w.toLong() * h))
                     w = (w * s).toInt().coerceAtLeast(1)
@@ -279,9 +281,9 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                 val engine = Engine(ctx.applicationContext, params, Gemini(Repo.apiKey, Repo.model)) { _, _, st ->
                     toastMsg = st
                 }
-                engine.retranslateSinglePage(targetIdx)
+                val count = engine.retranslateSinglePage(targetIdx)
                 reloadTick++
-                toastMsg = "Page ${targetIdx + 1} updated!"
+                toastMsg = if (count > 0) "Page ${targetIdx + 1} updated ($count bubbles)" else "Page ${targetIdx + 1}: 0 bubbles found"
             } catch (e: Exception) {
                 toastMsg = "Failed: ${e.message?.take(60) ?: "Try again"}"
             } finally {
@@ -995,6 +997,6 @@ private fun PageView(reader: PdfReader, i: Int, modifier: Modifier, scale: Conte
         value = try { reader.page(i) } catch (e: Exception) { null }
     }
     val b = bmp
-    if (b != null) Image(b.asImageBitmap(), null, modifier, contentScale = scale, colorFilter = colorFilter)
+    if (b != null) Image(bitmap = b.asImageBitmap(), contentDescription = null, modifier = modifier, contentScale = scale, colorFilter = colorFilter, filterQuality = FilterQuality.High)
     else Box(modifier.background(pal.sf))
 }

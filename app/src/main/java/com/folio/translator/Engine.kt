@@ -122,8 +122,8 @@ class Engine(
         }
     }
 
-    /** Re-translates a single page in-place inside the translated PDF (or Book JSON) with aggressive split rescue. */
-    suspend fun retranslateSinglePage(outPageIdx: Int): Unit = withContext(Dispatchers.IO) {
+    /** Re-translates a single page in-place at HD resolution with aggressive 2-half neutral rescue. Returns bubble count. */
+    suspend fun retranslateSinglePage(outPageIdx: Int): Int = withContext(Dispatchers.IO) {
         val srcPageNum = (doc.outFrom + outPageIdx).coerceIn(1, doc.pages)
         val pfd = ParcelFileDescriptor.open(File(doc.src), ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = PdfRenderer(pfd)
@@ -146,13 +146,13 @@ class Engine(
                         }
                     }
                 }
-                return@withContext
+                return@withContext 1
             }
 
-            // Visual mode (COMIC / MANGA / MANHWA)
-            val targetW = if (p.mode == Mode.COMIC) 1450 else 1300
-            val full = render(renderer, srcPageNum, targetW)
+            val portraitW = if (p.mode == Mode.COMIC) 1850 else 1650
+            val full = renderSmart(renderer, srcPageNum, portraitW, 2400)
             val sliceBytesList = ArrayList<Pair<ByteArray, Pair<Int, Int>>>()
+            var totalBubbles = 0
             try {
                 val w = full.width
                 val h = full.height
@@ -165,8 +165,10 @@ class Engine(
                     val slice = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888)
                     try {
                         Canvas(slice).drawBitmap(full, 0f, -y.toFloat(), null)
-                        retry(srcPageNum) { processSlice(slice, forceSplitIfEmpty = true) }
-                        sliceBytesList.add(slice.toJpeg(92) to (w to hh))
+                        retry(srcPageNum) {
+                            totalBubbles += processSlice(slice, allowSplit = true)
+                        }
+                        sliceBytesList.add(slice.toJpeg(95) to (w to hh))
                     } finally {
                         slice.recycle()
                     }
@@ -187,7 +189,7 @@ class Engine(
                 }
                 val totalW = sliceBytesList.maxOf { it.second.first }
                 val totalH = sliceBytesList.sumOf { it.second.second }
-                val s = if (totalH > 14000) 14000f / totalH else 0.6f
+                val s = if (totalH > 14000) 14000f / totalH else 0.5f
                 val newPage = PDPage(PDRectangle(totalW * s, totalH * s))
                 val oldPage = pd.getPage(outPageIdx)
                 pd.pages.insertBefore(newPage, oldPage)
@@ -207,6 +209,7 @@ class Engine(
             }
             tmpFile.copyTo(outFile, overwrite = true)
             tmpFile.delete()
+            totalBubbles
         } finally {
             try { renderer.close() } catch (e: Exception) { }
             try { pfd.close() } catch (e: Exception) { }
@@ -238,12 +241,13 @@ class Engine(
         }
     }
 
-    private fun render(r: PdfRenderer, pg: Int, targetW: Int): Bitmap {
+    private fun renderSmart(r: PdfRenderer, pg: Int, portraitW: Int, landscapeW: Int): Bitmap {
         val page = r.openPage(pg - 1)
         try {
-            var w = targetW
-            var h = (w * page.height.toFloat() / page.width).toInt().coerceAtLeast(1)
-            val cap = 14_000_000L
+            val isWide = page.width > page.height * 1.1f
+            var w = if (isWide) landscapeW else portraitW
+            var h = (w * page.height.toFloat() / page.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+            val cap = 10_000_000L
             if (w.toLong() * h > cap) {
                 val s = Math.sqrt(cap.toDouble() / (w.toLong() * h))
                 w = (w * s).toInt().coerceAtLeast(1)
@@ -272,7 +276,7 @@ class Engine(
         val out = if (raw.length >= 40) {
             gem.generate(bookPrompt(raw), null, false)
         } else {
-            val bmp = render(r, pg, 1400)
+            val bmp = renderSmart(r, pg, 1500, 2000)
             val jpg = bmp.toJpeg(88)
             bmp.recycle()
             gem.generate(bookPrompt(null), jpg, false)
@@ -294,12 +298,12 @@ class Engine(
 
     // ---------- VISUAL modes (COMIC / MANGA / MANHWA) ----------
     private suspend fun mangaPage(r: PdfRenderer, pg: Int) {
-        val targetW = when (p.mode) {
-            Mode.COMIC -> 1400
-            Mode.MANGA -> 1300
-            else -> 1150
+        val portraitW = when (p.mode) {
+            Mode.COMIC -> 1800
+            Mode.MANGA -> 1600
+            else -> 1300
         }
-        val full = render(r, pg, targetW)
+        val full = renderSmart(r, pg, portraitW, 2400)
         try {
             val w = full.width
             val h = full.height
@@ -314,9 +318,10 @@ class Engine(
                 val slice = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888)
                 try {
                     Canvas(slice).drawBitmap(full, 0f, -y.toFloat(), null)
-                    processSlice(slice, forceSplitIfEmpty = false)
+                    // Auto split-rescue on interior pages (pg > 1) whenever pass 1 returns 0 bubbles
+                    processSlice(slice, allowSplit = (pg > 1))
                     FileOutputStream(pn(pg, String.format(Locale.US, "_s%02d.jpg", idx))).use {
-                        slice.compress(Bitmap.CompressFormat.JPEG, 92, it)
+                        slice.compress(Bitmap.CompressFormat.JPEG, 95, it)
                     }
                 } finally {
                     slice.recycle()
@@ -332,67 +337,97 @@ class Engine(
         }
     }
 
-    private suspend fun processSlice(slice: Bitmap, forceSplitIfEmpty: Boolean) {
-        val raw = gem.generate(mangaPrompt(), slice.toJpeg(90), true)
+    private suspend fun processSlice(slice: Bitmap, allowSplit: Boolean): Int {
+        val raw = gem.generate(mangaPrompt(neutral = false), slice.toJpeg(90), true)
         val bubbles = parseBubbles(raw)
-        val shouldSplit = slice.height >= 650 && (raw.isBlank() || (forceSplitIfEmpty && bubbles.isEmpty()))
-        if (!shouldSplit) {
+        if (bubbles.isNotEmpty() || !allowSplit || minOf(slice.width, slice.height) < 550) {
             paintBubbles(slice, bubbles)
-            return
+            return bubbles.size
         }
-        val mid = slice.height / 2
+
+        // Rescue pass: split wide spreads left/right, portrait pages top/bottom, using neutral OCR prompt
+        var totalPainted = 0
         val c = Canvas(slice)
-        listOf(0 to mid, mid to (slice.height - mid)).forEachIndexed { idx, (startY, partH) ->
-            currentCoroutineContext().ensureActive()
-            if (idx > 0) delay(2000L)
-            val sub = Bitmap.createBitmap(slice, 0, startY, slice.width, partH)
-            try {
-                val subRaw = gem.generate(mangaPrompt(), sub.toJpeg(90), true)
-                val subBubbles = parseBubbles(subRaw)
-                if (subBubbles.isNotEmpty()) {
-                    paintBubbles(sub, subBubbles)
-                    c.drawBitmap(sub, 0f, startY.toFloat(), null)
+        val isWide = slice.width > slice.height * 1.15f
+        if (isWide) {
+            val mid = slice.width / 2
+            listOf(0 to mid, mid to (slice.width - mid)).forEachIndexed { idx, (startX, partW) ->
+                currentCoroutineContext().ensureActive()
+                delay(if (idx == 0) 1500L else 2000L)
+                val sub = Bitmap.createBitmap(slice, startX, 0, partW, slice.height)
+                try {
+                    val subRaw = gem.generate(mangaPrompt(neutral = true), sub.toJpeg(90), true)
+                    val subBubbles = parseBubbles(subRaw)
+                    if (subBubbles.isNotEmpty()) {
+                        paintBubbles(sub, subBubbles)
+                        c.drawBitmap(sub, startX.toFloat(), 0f, null)
+                        totalPainted += subBubbles.size
+                    }
+                } finally {
+                    sub.recycle()
                 }
-            } finally {
-                sub.recycle()
+            }
+        } else {
+            val mid = slice.height / 2
+            listOf(0 to mid, mid to (slice.height - mid)).forEachIndexed { idx, (startY, partH) ->
+                currentCoroutineContext().ensureActive()
+                delay(if (idx == 0) 1500L else 2000L)
+                val sub = Bitmap.createBitmap(slice, 0, startY, slice.width, partH)
+                try {
+                    val subRaw = gem.generate(mangaPrompt(neutral = true), sub.toJpeg(90), true)
+                    val subBubbles = parseBubbles(subRaw)
+                    if (subBubbles.isNotEmpty()) {
+                        paintBubbles(sub, subBubbles)
+                        c.drawBitmap(sub, 0f, startY.toFloat(), null)
+                        totalPainted += subBubbles.size
+                    }
+                } finally {
+                    sub.recycle()
+                }
             }
         }
+        return totalPainted
     }
 
-    private fun mangaPrompt(): String = buildString {
-        when (p.mode) {
-            Mode.COMIC -> {
-                append("You are an elite Western comic book (Marvel, DC, Image/Invincible) translator & typesetter.\n")
-                append("Read panels LEFT-TO-RIGHT, TOP-TO-BOTTOM.\n")
-                append("CRITICAL DETECTION RULES:\n")
-                append("1. Detect EVERY SINGLE English text block: standard white speech balloons, chained/connected multi-part balloons, colored narration caption boxes (orange, yellow, pink, blue, grey, black), AND small handwritten/italic/cursive journal or monologue captions.\n")
-                append("2. For chained/connected speech bubbles (e.g. 2 or 3 bubbles touching or linked by bridges), return a SEPARATE tight box for EACH individual bubble—NEVER merge multiple bubbles into one big box.\n")
-                append("3. On dense multi-panel pages (8 to 16 panels), scan EVERY panel carefully from top-left to bottom-right so NO small caption box is missed.\n")
-                append("4. Ignore giant illustrated sound effects (BOOM, KRAK, WHOOSH) and background building signs.\n")
-            }
-            Mode.MANHWA -> {
-                append("You are an elite Korean Manhwa / Chinese Manhua webtoon scanlation translator & typesetter.\n")
-                append("Read TOP-TO-BOTTOM along the vertical strip.\n")
-                append("Detect EVERY speech bubble, thought bubble, floating narration, dark demonic bubble, and glowing RPG System/Status box. Ignore giant background SFX and watermarks.\n")
-            }
-            else -> {
-                append("You are an elite Japanese Manga scanlation translator & typesetter.\n")
-                append("Read panels RIGHT-TO-LEFT, TOP-TO-BOTTOM.\n")
-                append("Detect EVERY English speech bubble, tall narrow vertical bubble, thought bubble, caption box, and small side-comment dialogue. Ignore Japanese SFX artwork and watermarks.\n")
+    private fun mangaPrompt(neutral: Boolean): String = buildString {
+        if (neutral) {
+            append("Perform accurate OCR and translation for every English speech bubble and narration caption box in this fictional comic image.\n")
+            append("Detect ALL speech balloons, chained bubbles, colored caption boxes, and handwritten/italic narration boxes—even small ones. Ignore giant sound effects.\n")
+        } else {
+            when (p.mode) {
+                Mode.COMIC -> {
+                    append("You are an elite Western comic book (Marvel, DC, Image/Invincible) translator & typesetter.\n")
+                    append("Read panels LEFT-TO-RIGHT, TOP-TO-BOTTOM.\n")
+                    append("CRITICAL DETECTION RULES:\n")
+                    append("1. Detect EVERY SINGLE English text block: standard white speech balloons, chained/connected multi-part balloons, colored narration caption boxes (orange, yellow, pink, blue, grey, black), AND small handwritten/italic/cursive journal or monologue captions.\n")
+                    append("2. For chained/connected speech bubbles (2 or 3 bubbles touching), return a SEPARATE tight box strictly around the text inside EACH individual bubble—NEVER merge multiple bubbles or include empty background sky outside the bubble.\n")
+                    append("3. On dense multi-panel pages, scan EVERY panel carefully from top-left to bottom-right so NO small caption box is missed.\n")
+                    append("4. Ignore giant illustrated sound effects (BOOM, KRAK, WHOOSH, SHUNK, SPLOOSH) and background building signs.\n")
+                }
+                Mode.MANHWA -> {
+                    append("You are an elite Korean Manhwa / Chinese Manhua webtoon scanlation translator & typesetter.\n")
+                    append("Read TOP-TO-BOTTOM along the vertical strip.\n")
+                    append("Detect EVERY speech bubble, thought bubble, floating narration, dark bubble, and RPG System/Status box. Ignore giant background SFX and watermarks.\n")
+                }
+                else -> {
+                    append("You are an elite Japanese Manga scanlation translator & typesetter.\n")
+                    append("Read panels RIGHT-TO-LEFT, TOP-TO-BOTTOM.\n")
+                    append("Detect EVERY English speech bubble, tall narrow vertical bubble, thought bubble, caption box, and small side-comment dialogue. Ignore Japanese SFX artwork and watermarks.\n")
+                }
             }
         }
         append("For each text block, return a JSON object with:\n")
-        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, tightly enclosing ONLY the English text inside that bubble/box without covering character faces or crossing borders.\n")
-        append("- \"dark\": boolean (true if the bubble/box background is black or very dark with light text; false if white, yellow, orange, pink, grey, or light with dark text).\n")
+        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, tightly enclosing ONLY the English text inside that bubble/box without extending outside the bubble border.\n")
+        append("- \"dark\": boolean (true ONLY if the paper inside the bubble/box itself is black/dark with light text; false if white/yellow/orange/pink/light with dark text).\n")
         append("- \"shape\": \"rect\" for rectangular narration/caption/journal/system boxes, or \"oval\" for rounded speech/thought bubbles.\n")
-        if (p.tone == Tone.DESI) {
-            append("- \"translation\": Raw, punchy, expressive desi fan-scanlation style in ${p.lang.instruction} ")
-            append("Match the dramatic energy of fictional action comics (natural slang/heat, never stiff or textbook). ")
+        if (p.tone == Tone.DESI && !neutral) {
+            append("- \"translation\": Natural, punchy, expressive desi fan-scanlation style in ${p.lang.instruction} ")
+            append("Match the dramatic tone of fictional comic dialogue (natural conversational energy, never stiff or textbook). ")
         } else {
             append("- \"translation\": Clean, natural, punchy conversational dialogue in ${p.lang.instruction} ")
         }
-        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible, Viltrumite, Spider-Man, Kraven, Batman, Gotham, Doom in English where natural.\n")
-        append("Return ONLY a valid JSON array. If there is genuinely zero dialogue or narration on the page, return [].")
+        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible, Viltrumite, Nolan, Spider-Man, Kraven, Batman, Sionis, Gotham, Doom in English where natural.\n")
+        append("Return ONLY a valid JSON array. If there is genuinely zero dialogue or narration on the image, return [].")
     }
 
     private fun parseBubbles(s: String): List<Bubble> {
@@ -439,28 +474,52 @@ class Engine(
     private fun satOf(c: Int): Int =
         maxOf(Color.red(c), Color.green(c), Color.blue(c)) - minOf(Color.red(c), Color.green(c), Color.blue(c))
 
-    private fun cleanBubbleColor(b: Bitmap, r: RectF, isDark: Boolean): Int {
-        val samples = ArrayList<Int>()
-        fun px(x: Float, y: Float) {
-            samples.add(b.getPixel(x.toInt().coerceIn(0, b.width - 1), y.toInt().coerceIn(0, b.height - 1)))
-        }
-        val inset = 2f
-        val stepX = (r.width() / 12f).coerceAtLeast(3f)
-        val stepY = (r.height() / 12f).coerceAtLeast(3f)
-        var x = r.left + inset
-        while (x <= r.right - inset) { px(x, r.top + inset); px(x, r.bottom - inset); x += stepX }
-        var y = r.top + inset
-        while (y <= r.bottom - inset) { px(r.left + inset, y); px(r.right - inset, y); y += stepY }
-        if (samples.isEmpty()) return if (isDark) Color.rgb(14, 14, 16) else Color.WHITE
+    /** Samples the interior of the bubble to find the true dominant paper color (immune to outer sky/background). */
+    private fun cleanBubbleColor(b: Bitmap, rawRect: RectF, fallbackDark: Boolean): Int {
+        val w = rawRect.width()
+        val h = rawRect.height()
+        val x0 = (rawRect.left + w * 0.12f).toInt().coerceIn(0, b.width - 1)
+        val x1 = (rawRect.right - w * 0.12f).toInt().coerceIn(x0, b.width - 1)
+        val y0 = (rawRect.top + h * 0.12f).toInt().coerceIn(0, b.height - 1)
+        val y1 = (rawRect.bottom - h * 0.12f).toInt().coerceIn(y0, b.height - 1)
 
-        samples.sortBy { lumOf(it) }
-        return if (!isDark) {
-            // Pick upper quartile to avoid ink strokes on light/colored bubbles
-            val pick = samples[(samples.size * 0.78f).toInt().coerceIn(0, samples.lastIndex)]
-            if (lumOf(pick) > 205 && satOf(pick) < 22) Color.WHITE else pick
-        } else {
-            val pick = samples[(samples.size * 0.20f).toInt().coerceIn(0, samples.lastIndex)]
-            if (lumOf(pick) < 55 && satOf(pick) < 22) Color.rgb(12, 12, 14) else pick
+        val stepX = ((x1 - x0) / 14).coerceAtLeast(1)
+        val stepY = ((y1 - y0) / 14).coerceAtLeast(1)
+        val buckets = HashMap<Int, IntArray>() // key -> [count, sumR, sumG, sumB]
+
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val c = b.getPixel(x, y)
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val bl = Color.blue(c)
+                val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (bl shr 4)
+                val acc = buckets.getOrPut(key) { IntArray(4) }
+                acc[0]++
+                acc[1] += r
+                acc[2] += g
+                acc[3] += bl
+                x += stepX
+            }
+            y += stepY
+        }
+
+        if (buckets.isEmpty()) return if (fallbackDark) Color.rgb(12, 12, 14) else Color.WHITE
+
+        var best: IntArray? = null
+        for (acc in buckets.values) {
+            if (best == null || acc[0] > best[0]) best = acc
+        }
+        val win = best!!
+        val avg = Color.rgb(win[1] / win[0], win[2] / win[0], win[3] / win[0])
+        val lum = lumOf(avg)
+        val sat = satOf(avg)
+        return when {
+            lum > 205 && sat < 24 -> Color.WHITE
+            lum < 45 && sat < 24 -> Color.rgb(12, 12, 14)
+            else -> avg
         }
     }
 
@@ -471,19 +530,22 @@ class Engine(
         val prepared = ArrayList<PreparedBubble>(bs.size)
 
         for (b in bs) {
-            val l = b.xmin / 1000f * bw
-            val t = b.ymin / 1000f * bh
-            val r = b.xmax / 1000f * bw
-            val bt = b.ymax / 1000f * bh
+            val l = (b.xmin / 1000f * bw).coerceIn(0f, bw)
+            val t = (b.ymin / 1000f * bh).coerceIn(0f, bh)
+            val r = (b.xmax / 1000f * bw).coerceIn(0f, bw)
+            val bt = (b.ymax / 1000f * bh).coerceIn(0f, bh)
             if (r - l < 10f || bt - t < 10f) continue
-            val px = (r - l) * 0.035f + 2.5f
-            val py = (bt - t) * 0.045f + 2.5f
+
+            val rawRect = RectF(l, t, r, bt)
+            val bg = cleanBubbleColor(bmp, rawRect, b.isDark)
+
+            val padX = if (b.isRect) (r - l) * 0.03f + 2f else (r - l) * 0.025f + 2f
+            val padY = if (b.isRect) (bt - t) * 0.04f + 2f else (bt - t) * 0.03f + 2f
             val rect = RectF(
-                (l - px).coerceAtLeast(0f), (t - py).coerceAtLeast(0f),
-                (r + px).coerceAtMost(bw), (bt + py).coerceAtMost(bh)
+                (l - padX).coerceAtLeast(0f), (t - padY).coerceAtLeast(0f),
+                (r + padX).coerceAtMost(bw), (bt + padY).coerceAtMost(bh)
             )
-            val bg = cleanBubbleColor(bmp, rect, b.isDark)
-            val radius = if (b.isRect) 4f else minOf(rect.width(), rect.height()) * 0.36f
+            val radius = if (b.isRect) 4f else minOf(rect.width(), rect.height()) * 0.44f
             val textColor = if (lumOf(bg) > 130) Color.rgb(14, 14, 18) else Color.WHITE
             val text = if (p.lang.latin) b.text.uppercase() else b.text
             prepared.add(PreparedBubble(rect, bg, radius, textColor, text, b.isRect))
@@ -512,13 +574,13 @@ class Engine(
             this.color = color
             typeface = if (p.lang.latin) comicTypeface else Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
-        val padFrac = if (isRect) 0.92f else 0.86f
+        val padFrac = if (isRect) 0.92f else 0.85f
         val availW = (r.width() * padFrac).toInt().coerceAtLeast(16)
         val availH = (r.height() * padFrac).coerceAtLeast(14f)
         val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
 
-        var lo = 6.5f
-        var hi = minOf(availH * 0.55f, 44f).coerceAtLeast(9f)
+        var lo = 7f
+        var hi = minOf(availH * 0.55f, 52f).coerceAtLeast(10f)
         var best = lo
         repeat(10) {
             val mid = (lo + hi) / 2f
@@ -628,7 +690,7 @@ private class JpegPdfWriter(file: File) {
     fun addPage(sl: List<Slice>) {
         val pw = sl.maxOf { it.w }
         val ph = sl.sumOf { it.h }
-        val s = if (ph > 14000) 14000f / ph else 0.6f
+        val s = if (ph > 14000) 14000f / ph else 0.5f
         val imgs = ArrayList<Int>()
         for (x in sl) {
             val id = next++
