@@ -15,6 +15,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,7 +45,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.BrightnessHigh
@@ -49,7 +53,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FormatAlignCenter
 import androidx.compose.material.icons.outlined.FormatAlignJustify
 import androidx.compose.material.icons.outlined.FormatAlignLeft
-import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -74,19 +78,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -115,7 +124,7 @@ class PdfReader(file: File, private val widthPx: Int) : Closeable {
     val count: Int = r.pageCount
     private val ratios: FloatArray
     @Volatile private var closed = false
-    private val cache = object : LruCache<Int, Bitmap>(64 * 1024 * 1024) {
+    private val cache = object : LruCache<Int, Bitmap>(72 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
     }
 
@@ -162,6 +171,8 @@ class PdfReader(file: File, private val widthPx: Int) : Closeable {
 fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
     val pal = LocalPal.current
     val view = LocalView.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val docs by Repo.docs.collectAsState()
     val doc = docs.firstOrNull { it.id == docId }
 
@@ -182,6 +193,11 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
     var showBookmarks by remember { mutableStateOf(false) }
     var jumpRequest by remember { mutableStateOf<Int?>(null) }
 
+    // Single-page re-translate state
+    var reloadTick by remember(doc.id) { mutableIntStateOf(0) }
+    var retranslating by remember(doc.id) { mutableStateOf(false) }
+    var toastMsg by remember(doc.id) { mutableStateOf<String?>(null) }
+
     // Live reader visual preferences
     var rThemeId by remember { mutableStateOf(Repo.readerTheme) }
     var fontSize by remember { mutableFloatStateOf(Repo.readerFontSize) }
@@ -193,7 +209,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
 
     val rTheme = READER_THEMES.firstOrNull { it.id == rThemeId } ?: READER_THEMES[2]
 
-    // Apply custom reader brightness safely and restore system brightness on exit
     LaunchedEffect(brightness) {
         val w = (view.context as? Activity)?.window ?: return@LaunchedEffect
         val lp = w.attributes
@@ -210,26 +225,32 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
         }
     }
     LaunchedEffect(hudVisible) { onHudChange(hudVisible) }
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null && !retranslating) {
+            delay(2600)
+            toastMsg = null
+        }
+    }
 
     val file = if (showTr && hasOut) File(doc.outPath!!) else File(doc.src)
-    val widthPx = LocalContext.current.resources.displayMetrics.widthPixels
+    val baseWidthPx = ctx.resources.displayMetrics.widthPixels
+    val renderWidthPx = (baseWidthPx * 1.35f).toInt().coerceIn(baseWidthPx, 1600)
     val p0 = remember(file.path) { doc.progress }
     var cur by remember(file.path) { mutableIntStateOf(-1) }
 
-    // Load live text pages when Book mode is active
-    val textPages by produceState<List<String>?>(null, doc.id, showTr, doc.bookTextPath, doc.outPath, textMode) {
+    val textPages by produceState<List<String>?>(null, doc.id, showTr, doc.bookTextPath, doc.outPath, textMode, reloadTick) {
         value = if (textMode) {
             withContext(Dispatchers.IO) { Repo.loadBookPages(doc, showTr && hasOut) }
         } else null
     }
     val useTextReader = textMode && !textPages.isNullOrEmpty()
 
-    val reader by produceState<PdfReader?>(null, file.path, useTextReader) {
+    val reader by produceState<PdfReader?>(null, file.path, useTextReader, reloadTick) {
         if (useTextReader) {
             value = null
             return@produceState
         }
-        val r = withContext(Dispatchers.IO) { try { PdfReader(file, widthPx) } catch (e: Exception) { null } }
+        val r = withContext(Dispatchers.IO) { try { PdfReader(file, renderWidthPx) } catch (e: Exception) { null } }
         value = r
         awaitDispose { r?.close() }
     }
@@ -239,9 +260,39 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                      else ((p0 * totalCount).roundToInt() - 1).coerceIn(0, (totalCount - 1).coerceAtLeast(0))
     val isBookmarked = activePage in doc.bookmarks
 
+    fun retranslateCurrentPage() {
+        if (retranslating || !hasOut || !showTr) return
+        if (Repo.apiKey.isBlank()) {
+            toastMsg = "Add Gemini API key in Settings first."
+            return
+        }
+        val lang = doc.langEnum?.let { runCatching { Lang.valueOf(it) }.getOrNull() }
+            ?: Lang.values().firstOrNull { it.label == doc.lang }
+            ?: Lang.ROMAN_URDU
+        val tone = runCatching { Tone.valueOf(doc.tone) }.getOrDefault(Tone.DESI)
+        val targetIdx = activePage
+        retranslating = true
+        toastMsg = "Re-translating Page ${targetIdx + 1}\u2026"
+        scope.launch {
+            try {
+                val params = JobParams(doc.id, doc.title, doc.suggested, lang, doc.outFrom, doc.pages, tone)
+                val engine = Engine(ctx.applicationContext, params, Gemini(Repo.apiKey, Repo.model)) { _, _, st ->
+                    toastMsg = st
+                }
+                engine.retranslateSinglePage(targetIdx)
+                reloadTick++
+                toastMsg = "Page ${targetIdx + 1} updated!"
+            } catch (e: Exception) {
+                toastMsg = "Failed: ${e.message?.take(60) ?: "Try again"}"
+            } finally {
+                retranslating = false
+            }
+        }
+    }
+
     val pdfFilter = remember(rThemeId, doc.suggested) {
         when {
-            doc.suggested == Mode.MANGA && rThemeId != "sepia" -> null
+            doc.suggested.isVisual && rThemeId != "sepia" -> null
             rThemeId == "sepia" -> ColorFilter.colorMatrix(
                 ColorMatrix(
                     floatArrayOf(
@@ -267,7 +318,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
     }
 
     Box(Modifier.fillMaxSize().background(if (useTextReader) rTheme.bg else pal.out)) {
-        // Main Reader Content
         if (textMode && textPages == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -277,7 +327,7 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                 }
             }
         } else if (useTextReader) {
-            key(doc.id, showTr, paged) {
+            key(doc.id, showTr, paged, reloadTick) {
                 TextReaderBody(
                     pages = textPages!!,
                     docId = doc.id,
@@ -336,14 +386,14 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
             val barBg = if (pal.dark) Color(0xDE161615) else Color(0xF0F7F6F2)
             Column(Modifier.fillMaxWidth().background(barBg)) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(doc.title, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(doc.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             "${if (showTr && hasOut) doc.lang?.substringBefore(" (") else "Original"} \u00B7 Page ${activePage + 1}/$totalCount",
-                            fontSize = 11.5.sp, color = pal.mu
+                            fontSize = 11.sp, color = pal.mu
                         )
                     }
                     Spacer(Modifier.width(6.dp))
@@ -352,27 +402,45 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                         Box(
                             Modifier
                                 .pressClick { showTr = !showTr }
-                                .height(32.dp)
+                                .height(34.dp)
                                 .clip(CircleShape)
                                 .background(if (on) pal.ac2 else Color.Transparent)
                                 .border(1.dp, if (on) pal.ac.copy(alpha = 0.4f) else pal.bd, CircleShape)
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(if (on) "TR" else "EN", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = if (on) pal.ac else pal.mu)
+                            Text(if (on) "TR" else "EN", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (on) pal.ac else pal.mu)
                         }
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
+                        if (showTr) {
+                            Box(
+                                Modifier
+                                    .pressClick { retranslateCurrentPage() }
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (retranslating) pal.ac2 else Color.Transparent)
+                                    .border(1.dp, if (retranslating) pal.ac.copy(alpha = 0.4f) else pal.bd, RoundedCornerShape(10.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (retranslating) {
+                                    CircularProgressIndicator(color = pal.ac, strokeWidth = 1.8.dp, modifier = Modifier.size(16.dp))
+                                } else {
+                                    Icon(Icons.Outlined.Refresh, "Re-translate page", tint = pal.mu, modifier = Modifier.size(19.dp))
+                                }
+                            }
+                            Spacer(Modifier.width(5.dp))
+                        }
                     }
                     IconBox(
                         if (isBookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
                         "Bookmark page",
                         active = isBookmarked
                     ) { Repo.toggleBookmark(doc.id, activePage) }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(5.dp))
                     IconBox(Icons.Outlined.Bookmarks, "Bookmarks list", active = doc.bookmarks.isNotEmpty()) {
                         showBookmarks = true
                     }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(5.dp))
                     Box(
                         Modifier
                             .pressClick { showAa = true }
@@ -382,10 +450,28 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                             .border(1.dp, pal.ac.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("Aa", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = pal.ac)
+                        Text("Aa", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = pal.ac)
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(pal.bd))
+            }
+        }
+
+        // Status pill for single-page re-translate
+        AnimatedVisibility(
+            visible = toastMsg != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 68.dp)
+        ) {
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(if (pal.dark) Color(0xE61A1A19) else Color(0xF2FFFFFF))
+                    .border(1.dp, pal.ac.copy(alpha = 0.45f), CircleShape)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(toastMsg.orEmpty(), fontSize = 12.sp, color = pal.tx, fontWeight = FontWeight.Medium)
             }
         }
 
@@ -455,7 +541,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
 
                 Spacer(Modifier.height(14.dp))
 
-                // 4 Theme Swatches (White / Sepia / Dark / Black)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     READER_THEMES.forEach { t ->
                         val sel = t.id == rThemeId
@@ -477,7 +562,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
 
                 Spacer(Modifier.height(18.dp))
 
-                // Brightness Slider
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Outlined.BrightnessLow, null, tint = pal.mu, modifier = Modifier.size(18.dp))
                     Slider(
@@ -492,7 +576,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
 
                 Spacer(Modifier.height(14.dp))
 
-                // Reading Mode (Paged vs Continuous) & View Type (Live Text vs PDF for Books)
                 Seg(listOf("scroll" to "Continuous Scroll", "paged" to "Page by Page"), if (paged) "paged" else "scroll") {
                     paged = it == "paged"
                 }
@@ -506,7 +589,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
 
                 if (useTextReader) {
                     Spacer(Modifier.height(18.dp))
-                    // Font Size (- / +)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Font Size", fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -521,13 +603,11 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                     }
 
                     Spacer(Modifier.height(14.dp))
-                    // Font Family
                     Seg(listOf("serif" to "Serif", "sans" to "Sans", "mono" to "Mono"), fontFam) {
                         fontFam = it; Repo.readerFontFamily = it
                     }
 
                     Spacer(Modifier.height(16.dp))
-                    // Alignment
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("Alignment", fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -538,7 +618,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                     }
 
                     Spacer(Modifier.height(14.dp))
-                    // Margins
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Page Margins", fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -551,7 +630,6 @@ fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
                     }
 
                     Spacer(Modifier.height(14.dp))
-                    // Line Spacing
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Line Spacing", fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -792,47 +870,119 @@ private fun PdfReaderBody(
     onPage: (Int) -> Unit
 ) {
     var cur by remember { mutableIntStateOf(initial) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+
     val report: (Int) -> Unit = { cur = it; onPage(it) }
     LaunchedEffect(cur) {
         delay(600)
         Repo.setProgress(docId, (cur + 1f) / reader.count.coerceAtLeast(1))
     }
 
-    if (paged) {
-        val ps = rememberPagerState(initialPage = initial) { reader.count }
-        LaunchedEffect(ps) { snapshotFlow { ps.currentPage }.collect { report(it) } }
-        LaunchedEffect(jumpTo) {
-            if (jumpTo != null) {
-                ps.scrollToPage(jumpTo.coerceIn(0, (reader.count - 1).coerceAtLeast(0)))
-                onJumped()
-            }
-        }
-        HorizontalPager(state = ps, modifier = Modifier.fillMaxSize()) { i ->
-            PageView(
-                reader, i,
-                Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onToggleHud() },
-                ContentScale.Fit,
-                colorFilter
+    val zoomContainerModifier = Modifier
+        .fillMaxSize()
+        .onSizeChanged { boxSize = it }
+        .pointerInput(Unit) {
+            detectTapGestures(
+                onTap = { onToggleHud() },
+                onDoubleTap = { tap ->
+                    if (scale > 1.05f) {
+                        scale = 1f
+                        offset = Offset.Zero
+                    } else {
+                        val targetScale = 2.3f
+                        val maxX = (boxSize.width * (targetScale - 1f) / 2f).coerceAtLeast(0f)
+                        val maxY = (boxSize.height * (targetScale - 1f) / 2f).coerceAtLeast(0f)
+                        val dx = (boxSize.width / 2f - tap.x) * (targetScale - 1f)
+                        val dy = (boxSize.height / 2f - tap.y) * (targetScale - 1f)
+                        scale = targetScale
+                        offset = Offset(dx.coerceIn(-maxX, maxX), dy.coerceIn(-maxY, maxY))
+                    }
+                }
             )
         }
-    } else {
-        val ls = rememberLazyListState(initialFirstVisibleItemIndex = initial)
-        LaunchedEffect(ls) { snapshotFlow { ls.firstVisibleItemIndex }.collect { report(it) } }
-        LaunchedEffect(jumpTo) {
-            if (jumpTo != null) {
-                ls.scrollToItem(jumpTo.coerceIn(0, (reader.count - 1).coerceAtLeast(0)))
-                onJumped()
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                do {
+                    val event = awaitPointerEvent()
+                    val pressedCount = event.changes.count { it.pressed }
+                    val zoomChange = event.calculateZoom()
+                    val panChange = event.calculatePan()
+                    if (pressedCount >= 2 || scale > 1.02f) {
+                        val newScale = (scale * zoomChange).coerceIn(1f, 4f)
+                        val maxX = (boxSize.width * (newScale - 1f) / 2f).coerceAtLeast(0f)
+                        val maxY = (boxSize.height * (newScale - 1f) / 2f).coerceAtLeast(0f)
+                        if (newScale <= 1.02f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = newScale
+                            offset = Offset(
+                                (offset.x + panChange.x).coerceIn(-maxX, maxX),
+                                (offset.y + panChange.y).coerceIn(-maxY, maxY)
+                            )
+                        }
+                        if (pressedCount >= 2 || scale > 1.02f) {
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    }
+                } while (event.changes.any { it.pressed })
             }
         }
-        LazyColumn(
-            state = ls,
-            contentPadding = PaddingValues(top = 56.dp, bottom = 140.dp),
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onToggleHud() }
-        ) {
-            items(reader.count) { i ->
-                PageView(reader, i, Modifier.fillMaxWidth().aspectRatio(reader.ratio(i)), ContentScale.FillWidth, colorFilter)
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            translationX = offset.x
+            translationY = offset.y
+        }
+
+    Box(zoomContainerModifier) {
+        if (paged) {
+            val ps = rememberPagerState(initialPage = initial) { reader.count }
+            LaunchedEffect(ps) {
+                snapshotFlow { ps.currentPage }.collect {
+                    scale = 1f
+                    offset = Offset.Zero
+                    report(it)
+                }
+            }
+            LaunchedEffect(jumpTo) {
+                if (jumpTo != null) {
+                    scale = 1f
+                    offset = Offset.Zero
+                    ps.scrollToPage(jumpTo.coerceIn(0, (reader.count - 1).coerceAtLeast(0)))
+                    onJumped()
+                }
+            }
+            HorizontalPager(
+                state = ps,
+                userScrollEnabled = scale <= 1.02f,
+                modifier = Modifier.fillMaxSize()
+            ) { i ->
+                PageView(reader, i, Modifier.fillMaxSize(), ContentScale.Fit, colorFilter)
+            }
+        } else {
+            val ls = rememberLazyListState(initialFirstVisibleItemIndex = initial)
+            LaunchedEffect(ls) { snapshotFlow { ls.firstVisibleItemIndex }.collect { report(it) } }
+            LaunchedEffect(jumpTo) {
+                if (jumpTo != null) {
+                    scale = 1f
+                    offset = Offset.Zero
+                    ls.scrollToItem(jumpTo.coerceIn(0, (reader.count - 1).coerceAtLeast(0)))
+                    onJumped()
+                }
+            }
+            LazyColumn(
+                state = ls,
+                userScrollEnabled = scale <= 1.02f,
+                contentPadding = PaddingValues(top = 56.dp, bottom = 140.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(reader.count) { i ->
+                    PageView(reader, i, Modifier.fillMaxWidth().aspectRatio(reader.ratio(i)), ContentScale.FillWidth, colorFilter)
+                }
             }
         }
     }

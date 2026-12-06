@@ -100,8 +100,12 @@ class TranslationService : Service() {
                 Repo.update { l ->
                     l.map {
                         if (it.id == p.docId) it.copy(
+                            suggested = p.mode,
                             outPath = keep.path,
                             lang = p.lang.label,
+                            langEnum = p.lang.name,
+                            tone = p.tone.name,
+                            outFrom = p.from,
                             progress = 0f,
                             bookTextPath = savedBookText ?: it.bookTextPath,
                             lastOpened = System.currentTimeMillis()

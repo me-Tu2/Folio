@@ -18,7 +18,15 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 
-enum class Mode { MANGA, BOOK }
+enum class Mode(val label: String, val badge: String) {
+    COMIC("Comics", "COMIC"),
+    MANGA("Manga", "MANGA"),
+    MANHWA("Manhwa / Manhua", "MANHWA"),
+    BOOK("Book / Novel", "BOOK");
+
+    val isVisual: Boolean get() = this != BOOK
+}
+
 enum class Tone(val label: String) { DESI("Raw / Desi"), CLEAN("Clean") }
 
 enum class Lang(val label: String, val code: String, val instruction: String) {
@@ -54,7 +62,10 @@ data class Doc(
     val bookmarks: List<Int> = emptyList(),
     val favorite: Boolean = false,
     val lastOpened: Long = 0L,
-    val bookTextPath: String? = null
+    val bookTextPath: String? = null,
+    val outFrom: Int = 1,
+    val langEnum: String? = null,
+    val tone: String = Tone.DESI.name
 )
 
 object Repo {
@@ -192,11 +203,13 @@ object Repo {
                 put("id", d.id); put("title", d.title); put("pages", d.pages)
                 put("src", d.src); put("mode", d.suggested.name); put("progress", d.progress.toDouble())
                 put("fav", d.favorite); put("lastOpened", d.lastOpened)
+                put("outFrom", d.outFrom); put("tone", d.tone)
                 val bms = JSONArray()
                 d.bookmarks.distinct().sorted().forEach { bms.put(it) }
                 put("bookmarks", bms)
                 if (d.outPath != null) put("out", d.outPath)
                 if (d.lang != null) put("lang", d.lang)
+                if (d.langEnum != null) put("langEnum", d.langEnum)
                 if (d.bookTextPath != null) put("bookText", d.bookTextPath)
             })
         }
@@ -207,6 +220,10 @@ object Repo {
         val d = doc(id) ?: return
         if (kotlin.math.abs(d.progress - p) < 0.002f) return
         update { l -> l.map { if (it.id == id) it.copy(progress = p.coerceIn(0f, 1f)) else it } }
+    }
+
+    fun setMode(id: String, mode: Mode) {
+        update { l -> l.map { if (it.id == id) it.copy(suggested = mode) else it } }
     }
 
     fun touchOpened(id: String) {
@@ -237,23 +254,83 @@ object Repo {
             val bms = ArrayList<Int>()
             val ba = o.optJSONArray("bookmarks")
             if (ba != null) for (j in 0 until ba.length()) bms.add(ba.getInt(j))
+            val m = runCatching { Mode.valueOf(o.getString("mode")) }.getOrDefault(Mode.COMIC)
             Doc(
                 id = o.getString("id"),
                 title = o.getString("title"),
                 pages = o.getInt("pages"),
                 src = o.getString("src"),
-                suggested = Mode.valueOf(o.getString("mode")),
+                suggested = m,
                 outPath = if (o.has("out")) o.getString("out") else null,
                 lang = if (o.has("lang")) o.getString("lang") else null,
                 progress = o.optDouble("progress", 0.0).toFloat(),
                 bookmarks = bms.distinct().sorted(),
                 favorite = o.optBoolean("fav", false),
                 lastOpened = o.optLong("lastOpened", 0L),
-                bookTextPath = if (o.has("bookText")) o.getString("bookText") else null
+                bookTextPath = if (o.has("bookText")) o.getString("bookText") else null,
+                outFrom = o.optInt("outFrom", 1),
+                langEnum = if (o.has("langEnum")) o.getString("langEnum") else null,
+                tone = o.optString("tone", Tone.DESI.name)
             )
         }
     } catch (e: Exception) {
         emptyList()
+    }
+
+    private fun detectVisualMode(pdfFile: File): Mode {
+        return try {
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                val r = PdfRenderer(pfd)
+                try {
+                    if (r.pageCount == 0) return Mode.COMIC
+                    // 1. Check aspect ratio across first 3 pages for tall webtoon Manhwa/Manhua strips
+                    val checkCount = minOf(3, r.pageCount)
+                    var tallCount = 0
+                    for (i in 0 until checkCount) {
+                        val p = r.openPage(i)
+                        try {
+                            val aspect = p.height.toFloat() / p.width.coerceAtLeast(1)
+                            if (aspect > 2.0f) tallCount++
+                        } finally { p.close() }
+                    }
+                    if (tallCount > 0) return Mode.MANHWA
+
+                    // 2. Sample interior page (page 2 or 3) so a colored Manga cover doesn't misclassify B&W Manga as Comic
+                    val sampleIdx = when {
+                        r.pageCount >= 3 -> 2
+                        r.pageCount == 2 -> 1
+                        else -> 0
+                    }
+                    val pg = r.openPage(sampleIdx)
+                    try {
+                        val w = 160
+                        val h = (w * pg.height.toFloat() / pg.width.coerceAtLeast(1)).toInt().coerceIn(80, 320)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        var colorful = 0
+                        var total = 0
+                        var y = 0
+                        while (y < h) {
+                            var x = 0
+                            while (x < w) {
+                                val c = bmp.getPixel(x, y)
+                                val sat = maxOf(Color.red(c), Color.green(c), Color.blue(c)) -
+                                    minOf(Color.red(c), Color.green(c), Color.blue(c))
+                                if (sat > 26) colorful++
+                                total++
+                                x += 4
+                            }
+                            y += 4
+                        }
+                        bmp.recycle()
+                        if (total > 0 && colorful.toFloat() / total > 0.06f) Mode.COMIC else Mode.MANGA
+                    } finally { pg.close() }
+                } finally { r.close() }
+            }
+        } catch (e: Exception) {
+            Mode.COMIC
+        }
     }
 
     fun importPdf(uri: Uri): Doc {
@@ -269,16 +346,17 @@ object Repo {
             val r = PdfRenderer(pfd)
             try { r.pageCount } finally { r.close() }
         }
-        val mode = try {
+        val isTextBook = try {
             PDDocument.load(f).use { d ->
                 val s = PDFTextStripper()
                 s.setStartPage(1)
                 s.setEndPage(minOf(3, d.numberOfPages))
-                if (s.getText(d).trim().length < 150) Mode.MANGA else Mode.BOOK
+                s.getText(d).trim().length >= 150
             }
         } catch (e: Exception) {
-            Mode.BOOK
+            false
         }
+        val mode = if (isTextBook) Mode.BOOK else detectVisualMode(f)
         val doc = Doc(
             id = id,
             title = name.removeSuffix(".pdf").removeSuffix(".PDF"),

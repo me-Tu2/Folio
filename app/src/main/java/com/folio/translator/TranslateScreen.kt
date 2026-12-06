@@ -96,6 +96,7 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
             if (a < 1 || b > d.pages || a > b) { err = "Page range must be between 1 and ${d.pages}."; return }
         }
         err = null
+        Repo.setMode(d.id, f.mode)
         TranslationService.start(ctx, JobParams(d.id, d.title, f.mode, f.lang, a, b, f.tone))
     }
 
@@ -120,7 +121,8 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                             fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            if (doc != null) "${doc.pages} pages in file" else "Opens your phone\u2019s file picker",
+                            if (doc != null) "${doc.pages} pages \u00B7 Auto-detected: ${doc.suggested.label}"
+                            else "Opens your phone\u2019s file picker",
                             fontSize = 12.sp, color = pal.mu
                         )
                     }
@@ -131,7 +133,7 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             docs.forEach { d ->
                                 DropdownMenuItem(
-                                    text = { Text(d.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    text = { Text("${d.title} (${d.suggested.badge})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     onClick = {
                                         f.docId = d.id; f.mode = d.suggested; f.from = "1"
                                         f.to = minOf(20, d.pages).toString(); menu = false
@@ -142,11 +144,17 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                     }
                 }
 
-                Lbl("Mode")
-                Seg(listOf("MANGA" to "Manga / Comic", "BOOK" to "Book / Text"), f.mode.name) { f.mode = Mode.valueOf(it) }
+                Lbl("Format")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Mode.values().forEach { m -> FChip(m.label, f.mode == m) { f.mode = m } }
+                }
                 Text(
-                    if (f.mode == Mode.MANGA) "Cleans bubbles cleanly and typesets with Hey Comic font."
-                    else "Extracts text page by page and rebuilds a clean PDF.",
+                    when (f.mode) {
+                        Mode.COMIC -> "Marvel, DC, Invincible \u00B7 left-to-right, cursive & colored boxes, chained balloons."
+                        Mode.MANGA -> "Japanese B&W manga \u00B7 right-to-left vertical bubbles, Hey Comic lettering."
+                        Mode.MANHWA -> "Vertical color strips \u00B7 slices long webtoons, dark & RPG status boxes."
+                        Mode.BOOK -> "Extracts text page by page \u00B7 opens in Live Aa Novel Reader + PDF."
+                    },
                     fontSize = 12.sp, color = pal.mu, modifier = Modifier.padding(top = 8.dp)
                 )
 
@@ -155,11 +163,11 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                     Lang.values().forEach { l -> FChip(l.label, f.lang == l) { f.lang = l } }
                 }
 
-                if (f.mode == Mode.MANGA) {
+                if (f.mode.isVisual) {
                     Lbl("Dialogue style")
                     Seg(listOf("DESI" to "Raw / Desi", "CLEAN" to "Clean"), f.tone.name) { f.tone = Tone.valueOf(it) }
                     Text(
-                        if (f.tone == Tone.DESI) "Punchy, raw fan-scanlation tone (Solo Leveling style)."
+                        if (f.tone == Tone.DESI) "Punchy, raw fan-scanlation tone (Solo Leveling / Berserk style)."
                         else "Smooth, standard conversational dialogue.",
                         fontSize = 12.sp, color = pal.mu, modifier = Modifier.padding(top = 8.dp)
                     )
@@ -238,7 +246,7 @@ private fun Queue(
     Column(Modifier.fillMaxWidth().clip(shape).background(pal.sf).border(1.dp, pal.bd, shape).padding(16.dp)) {
         Text(p.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
-            "${if (p.mode == Mode.MANGA) "Manga (${p.tone.label})" else "Book mode"} \u00B7 ${p.lang.label} \u00B7 pages ${p.from}\u2013${p.to}",
+            "${p.mode.label}${if (p.mode.isVisual) " (${p.tone.label})" else ""} \u00B7 ${p.lang.label} \u00B7 pages ${p.from}\u2013${p.to}",
             fontSize = 12.sp, color = pal.mu
         )
         Box(

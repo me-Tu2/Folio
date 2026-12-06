@@ -12,6 +12,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -85,14 +87,15 @@ import kotlin.math.roundToInt
 
 private fun flerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t.coerceIn(0f, 1f)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
     val pal = LocalPal.current
     val docs by Repo.docs.collectAsState()
     var grid by rememberSaveable { mutableStateOf(true) }
-    var filter by rememberSaveable { mutableIntStateOf(0) } // 0 = All, 1 = Bookmarked, 2 = Favourites
+    var filter by rememberSaveable { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(false) }
-    var del by remember { mutableStateOf<Doc?>(null) }
+    var editDoc by remember { mutableStateOf<Doc?>(null) }
 
     val heroDocs = remember(docs) { docs.sortedByDescending { it.lastOpened }.take(6) }
     val filteredDocs = remember(docs, filter) {
@@ -168,7 +171,7 @@ fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
                     }
                 } else {
                     gridItems(filteredDocs, key = { it.id }) { d ->
-                        Column(Modifier.pressClick(onLong = { del = d }) { onOpen(d.id) }) {
+                        Column(Modifier.pressClick(onLong = { editDoc = d }) { onOpen(d.id) }) {
                             Cover(d, Modifier.fillMaxWidth().aspectRatio(3f / 4f), false)
                             Spacer(Modifier.height(8.dp))
                             Meta(d)
@@ -206,7 +209,7 @@ fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
                     items(filteredDocs, key = { it.id }) { d ->
                         Column(Modifier.fillMaxWidth()) {
                             Row(
-                                Modifier.fillMaxWidth().pressClick(onLong = { del = d }) { onOpen(d.id) }.padding(vertical = 12.dp),
+                                Modifier.fillMaxWidth().pressClick(onLong = { editDoc = d }) { onOpen(d.id) }.padding(vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Cover(d, Modifier.width(48.dp).aspectRatio(3f / 4f), true)
@@ -222,14 +225,31 @@ fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
     }
 
     if (settings) SettingsDialog { settings = false }
-    del?.let { d ->
+    editDoc?.let { d ->
+        val latest = docs.firstOrNull { it.id == d.id } ?: d
         AlertDialog(
-            onDismissRequest = { del = null },
+            onDismissRequest = { editDoc = null },
             containerColor = pal.sf,
-            title = { Text("Delete document?", fontFamily = FontFamily.Serif) },
-            text = { Text(d.title, color = pal.mu) },
-            confirmButton = { TextButton({ Repo.delete(d.id); del = null }) { Text("Delete", color = pal.ac) } },
-            dismissButton = { TextButton({ del = null }) { Text("Cancel", color = pal.mu) } }
+            title = { Text(latest.title, fontFamily = FontFamily.Serif, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 18.sp) },
+            text = {
+                Column {
+                    Text("CATEGORY TAG", fontSize = 11.sp, letterSpacing = 0.8.sp, color = pal.mu)
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Mode.values().forEach { m ->
+                            FChip(m.badge, latest.suggested == m) {
+                                Repo.setMode(latest.id, m)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton({ editDoc = null }) { Text("Done", color = pal.ac, fontWeight = FontWeight.SemiBold) } },
+            dismissButton = {
+                TextButton({ Repo.delete(latest.id); editDoc = null }) {
+                    Text("Delete", color = Color(0xFFE06C75))
+                }
+            }
         )
     }
 }
@@ -344,8 +364,8 @@ private fun HeroBookStack(heroDocs: List<Doc>, onOpen: (String) -> Unit) {
                             null, tint = pal.ac, modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            "$pct% \u00B7 ${active.bookmarks.size} saved",
-                            fontSize = 12.sp,
+                            "${active.suggested.badge} \u00B7 $pct% \u00B7 ${active.bookmarks.size} saved",
+                            fontSize = 11.5.sp,
                             color = pal.mu
                         )
                     }
@@ -434,14 +454,8 @@ private fun BentoTile(
 ) {
     val pal = LocalPal.current
     val shape = RoundedCornerShape(18.dp)
-    val bg by animateColorAsState(
-        if (active) pal.ac2 else pal.sf,
-        spring(), label = "bentoBg"
-    )
-    val bd by animateColorAsState(
-        if (active) pal.ac.copy(alpha = 0.55f) else pal.bd,
-        spring(), label = "bentoBd"
-    )
+    val bg by animateColorAsState(if (active) pal.ac2 else pal.sf, spring(), label = "bentoBg")
+    val bd by animateColorAsState(if (active) pal.ac.copy(alpha = 0.55f) else pal.bd, spring(), label = "bentoBd")
     Column(
         modifier
             .pressClick(onClick = onClick)
@@ -511,7 +525,7 @@ private fun Cover(d: Doc, modifier: Modifier, small: Boolean, showBadge: Boolean
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        if (d.suggested == Mode.MANGA) "COMIC" else "BOOK",
+                        d.suggested.badge,
                         fontSize = 8.5.sp,
                         letterSpacing = 0.7.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -542,7 +556,7 @@ private fun Cover(d: Doc, modifier: Modifier, small: Boolean, showBadge: Boolean
         } else if (!small) {
             Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
                 Text(
-                    if (d.suggested == Mode.MANGA) "COMIC" else "BOOK",
+                    d.suggested.badge,
                     fontSize = 10.sp, letterSpacing = 0.8.sp, color = Color(0xB3F2F0EA)
                 )
                 Spacer(Modifier.height(8.dp))
