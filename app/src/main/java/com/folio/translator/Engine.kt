@@ -33,6 +33,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import kotlin.math.abs
 
 data class JobParams(
     val docId: String, val title: String, val mode: Mode, val lang: Lang,
@@ -58,8 +59,9 @@ private class Bubble(
 )
 
 private class PreparedBubble(
-    val rect: RectF, val bg: Int, val radius: Float,
-    val textColor: Int, val text: String, val isRect: Boolean
+    val rawRect: RectF, val bg: Int,
+    val textColor: Int, val text: String, val isRect: Boolean,
+    var cleanRect: RectF = rawRect
 )
 
 private class Slice(val file: File, val w: Int, val h: Int)
@@ -318,7 +320,6 @@ class Engine(
                 val slice = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888)
                 try {
                     Canvas(slice).drawBitmap(full, 0f, -y.toFloat(), null)
-                    // Auto split-rescue on interior pages (pg > 1) whenever pass 1 returns 0 bubbles
                     processSlice(slice, allowSplit = (pg > 1))
                     FileOutputStream(pn(pg, String.format(Locale.US, "_s%02d.jpg", idx))).use {
                         slice.compress(Bitmap.CompressFormat.JPEG, 95, it)
@@ -345,7 +346,6 @@ class Engine(
             return bubbles.size
         }
 
-        // Rescue pass: split wide spreads left/right, portrait pages top/bottom, using neutral OCR prompt
         var totalPainted = 0
         val c = Canvas(slice)
         val isWide = slice.width > slice.height * 1.15f
@@ -400,9 +400,9 @@ class Engine(
                     append("Read panels LEFT-TO-RIGHT, TOP-TO-BOTTOM.\n")
                     append("CRITICAL DETECTION RULES:\n")
                     append("1. Detect EVERY SINGLE English text block: standard white speech balloons, chained/connected multi-part balloons, colored narration caption boxes (orange, yellow, pink, blue, grey, black), AND small handwritten/italic/cursive journal or monologue captions.\n")
-                    append("2. For chained/connected speech bubbles (2 or 3 bubbles touching), return a SEPARATE tight box strictly around the text inside EACH individual bubble—NEVER merge multiple bubbles or include empty background sky outside the bubble.\n")
+                    append("2. For chained/connected speech bubbles (2 or 3 bubbles touching), return a SEPARATE box for EACH individual bubble—NEVER merge multiple bubbles into one box.\n")
                     append("3. On dense multi-panel pages, scan EVERY panel carefully from top-left to bottom-right so NO small caption box is missed.\n")
-                    append("4. Ignore giant illustrated sound effects (BOOM, KRAK, WHOOSH, SHUNK, SPLOOSH) and background building signs.\n")
+                    append("4. Ignore giant illustrated sound effects (BOOM, KRAK, WHOOSH, SHUNK, SPLOOSH, WHAMM) and background building signs.\n")
                 }
                 Mode.MANHWA -> {
                     append("You are an elite Korean Manhwa / Chinese Manhua webtoon scanlation translator & typesetter.\n")
@@ -417,7 +417,7 @@ class Engine(
             }
         }
         append("For each text block, return a JSON object with:\n")
-        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, tightly enclosing ONLY the English text inside that bubble/box without extending outside the bubble border.\n")
+        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, covering the COMPLETE interior of that bubble/caption box from the very first top line to the very last bottom line and punctuation so ZERO English letters stick out.\n")
         append("- \"dark\": boolean (true ONLY if the paper inside the bubble/box itself is black/dark with light text; false if white/yellow/orange/pink/light with dark text).\n")
         append("- \"shape\": \"rect\" for rectangular narration/caption/journal/system boxes, or \"oval\" for rounded speech/thought bubbles.\n")
         if (p.tone == Tone.DESI && !neutral) {
@@ -474,7 +474,6 @@ class Engine(
     private fun satOf(c: Int): Int =
         maxOf(Color.red(c), Color.green(c), Color.blue(c)) - minOf(Color.red(c), Color.green(c), Color.blue(c))
 
-    /** Samples the interior of the bubble to find the true dominant paper color (immune to outer sky/background). */
     private fun cleanBubbleColor(b: Bitmap, rawRect: RectF, fallbackDark: Boolean): Int {
         val w = rawRect.width()
         val h = rawRect.height()
@@ -485,7 +484,7 @@ class Engine(
 
         val stepX = ((x1 - x0) / 14).coerceAtLeast(1)
         val stepY = ((y1 - y0) / 14).coerceAtLeast(1)
-        val buckets = HashMap<Int, IntArray>() // key -> [count, sumR, sumG, sumB]
+        val buckets = HashMap<Int, IntArray>()
 
         var y = y0
         while (y <= y1) {
@@ -523,12 +522,255 @@ class Engine(
         }
     }
 
+    /**
+     * Photoshop Magic-Wand style bounded flood-fill cleaner:
+     * Spreads across the true bubble interior up to the black outline, erases ALL enclosed English ink
+     * (even lines outside Gemini's approximate box), protects outer borders/artwork, and returns the exact text bounds.
+     */
+    private fun smartCleanBubble(
+        bmp: Bitmap,
+        rawRect: RectF,
+        bg: Int,
+        isRect: Boolean,
+        otherRects: List<RectF>
+    ): RectF {
+        val bw = bmp.width
+        val bh = bmp.height
+        val rw = rawRect.width()
+        val rh = rawRect.height()
+
+        val expandX = (rw * 0.40f).coerceIn(40f, minOf(200f, bw * 0.20f))
+        val expandY = (rh * 0.65f).coerceIn(60f, minOf(280f, bh * 0.24f))
+
+        val sx0 = (rawRect.left - expandX).toInt().coerceIn(0, bw - 1)
+        val sy0 = (rawRect.top - expandY).toInt().coerceIn(0, bh - 1)
+        val sx1 = (rawRect.right + expandX).toInt().coerceIn(sx0, bw - 1)
+        val sy1 = (rawRect.bottom + expandY).toInt().coerceIn(sy0, bh - 1)
+        val sw = sx1 - sx0 + 1
+        val sh = sy1 - sy0 + 1
+        val totalPx = sw * sh
+        if (sw < 8 || sh < 8 || totalPx > 2_000_000) return fallbackClean(bmp, rawRect, bg, isRect)
+
+        val pixels = IntArray(totalPx)
+        bmp.getPixels(pixels, 0, sw, sx0, sy0, sw, sh)
+
+        val bgR = Color.red(bg)
+        val bgG = Color.green(bg)
+        val bgB = Color.blue(bg)
+        val bgLum = lumOf(bg)
+
+        fun isBg(c: Int): Boolean {
+            val dr = abs(Color.red(c) - bgR)
+            val dg = abs(Color.green(c) - bgG)
+            val db = abs(Color.blue(c) - bgB)
+            return (dr + dg + db) <= 95 && abs(lumOf(c) - bgLum) <= 48.0
+        }
+
+        // Block other bubbles' interiors (excluding pixels inside our own rawRect) so chained bubbles stay separate
+        val blocked = BooleanArray(totalPx)
+        for (o in otherRects) {
+            if (o.right < sx0 || o.left > sx1 || o.bottom < sy0 || o.top > sy1) continue
+            val ox0 = (o.left.toInt() - sx0).coerceIn(0, sw - 1)
+            val oy0 = (o.top.toInt() - sy0).coerceIn(0, sh - 1)
+            val ox1 = (o.right.toInt() - sx0).coerceIn(0, sw - 1)
+            val oy1 = (o.bottom.toInt() - sy0).coerceIn(0, sh - 1)
+            for (y in oy0..oy1) {
+                val py = (y + sy0).toFloat()
+                val row = y * sw
+                for (x in ox0..ox1) {
+                    val px = (x + sx0).toFloat()
+                    if (px >= rawRect.left && px <= rawRect.right && py >= rawRect.top && py <= rawRect.bottom) continue
+                    blocked[row + x] = true
+                }
+            }
+        }
+
+        // Pass A: Flood-fill bubble background from seeds inside rawRect
+        val visitedBg = BooleanArray(totalPx)
+        val queue = IntArray(totalPx)
+        var head = 0
+        var tail = 0
+
+        fun seedFrom(insetFrac: Float) {
+            val ix0 = ((rawRect.left + rw * insetFrac).toInt() - sx0).coerceIn(0, sw - 1)
+            val iy0 = ((rawRect.top + rh * insetFrac).toInt() - sy0).coerceIn(0, sh - 1)
+            val ix1 = ((rawRect.right - rw * insetFrac).toInt() - sx0).coerceIn(ix0, sw - 1)
+            val iy1 = ((rawRect.bottom - rh * insetFrac).toInt() - sy0).coerceIn(iy0, sh - 1)
+            for (y in iy0..iy1) {
+                val row = y * sw
+                for (x in ix0..ix1) {
+                    val idx = row + x
+                    if (!visitedBg[idx] && !blocked[idx] && isBg(pixels[idx])) {
+                        visitedBg[idx] = true
+                        queue[tail++] = idx
+                    }
+                }
+            }
+        }
+
+        seedFrom(0.15f)
+        if (tail < 12) seedFrom(0.02f)
+
+        while (head < tail) {
+            val cur = queue[head++]
+            val cx = cur % sw
+            val cy = cur / sw
+            if (cx > 0) {
+                val n = cur - 1
+                if (!visitedBg[n] && !blocked[n] && isBg(pixels[n])) { visitedBg[n] = true; queue[tail++] = n }
+            }
+            if (cx + 1 < sw) {
+                val n = cur + 1
+                if (!visitedBg[n] && !blocked[n] && isBg(pixels[n])) { visitedBg[n] = true; queue[tail++] = n }
+            }
+            if (cy > 0) {
+                val n = cur - sw
+                if (!visitedBg[n] && !blocked[n] && isBg(pixels[n])) { visitedBg[n] = true; queue[tail++] = n }
+            }
+            if (cy + 1 < sh) {
+                val n = cur + sw
+                if (!visitedBg[n] && !blocked[n] && isBg(pixels[n])) { visitedBg[n] = true; queue[tail++] = n }
+            }
+        }
+
+        val perimTotal = 2 * (sw + sh)
+        var perimBg = 0
+        for (x in 0 until sw) {
+            if (visitedBg[x]) perimBg++
+            if (visitedBg[(sh - 1) * sw + x]) perimBg++
+        }
+        for (y in 0 until sh) {
+            if (visitedBg[y * sw]) perimBg++
+            if (visitedBg[y * sw + (sw - 1)]) perimBg++
+        }
+
+        val rawArea = (rw * rh).coerceAtLeast(1f)
+        if (perimBg > perimTotal * 0.68f || tail < rawArea * 0.16f) {
+            return fallbackClean(bmp, rawRect, bg, isRect)
+        }
+
+        // Pass B: Flood-fill outside artwork & bubble borders from edges + blocked bubbles
+        val outside = BooleanArray(totalPx)
+        head = 0
+        tail = 0
+        fun seedOut(idx: Int) {
+            if (!visitedBg[idx] && !outside[idx]) {
+                outside[idx] = true
+                queue[tail++] = idx
+            }
+        }
+        for (x in 0 until sw) {
+            seedOut(x)
+            seedOut((sh - 1) * sw + x)
+        }
+        for (y in 0 until sh) {
+            seedOut(y * sw)
+            seedOut(y * sw + (sw - 1))
+        }
+        for (i in 0 until totalPx) {
+            if (blocked[i]) seedOut(i)
+        }
+
+        while (head < tail) {
+            val cur = queue[head++]
+            val cx = cur % sw
+            val cy = cur / sw
+            if (cx > 0) { val n = cur - 1; if (!visitedBg[n] && !outside[n]) { outside[n] = true; queue[tail++] = n } }
+            if (cx + 1 < sw) { val n = cur + 1; if (!visitedBg[n] && !outside[n]) { outside[n] = true; queue[tail++] = n } }
+            if (cy > 0) { val n = cur - sw; if (!visitedBg[n] && !outside[n]) { outside[n] = true; queue[tail++] = n } }
+            if (cy + 1 < sh) { val n = cur + sw; if (!visitedBg[n] && !outside[n]) { outside[n] = true; queue[tail++] = n } }
+        }
+
+        // Pass C: Erase all enclosed English text ink (!visitedBg && !outside) + 2px anti-aliasing halo
+        val ink = BooleanArray(totalPx)
+        var inkCount = 0
+        for (i in 0 until totalPx) {
+            if (!visitedBg[i] && !outside[i]) {
+                ink[i] = true
+                inkCount++
+            }
+        }
+
+        if (inkCount < 12) {
+            return fallbackClean(bmp, rawRect, bg, isRect)
+        }
+
+        var minIx = sw
+        var minIy = sh
+        var maxIx = -1
+        var maxIy = -1
+
+        for (y in 0 until sh) {
+            val row = y * sw
+            for (x in 0 until sw) {
+                val idx = row + x
+                if (ink[idx]) {
+                    val hasNeighbor = (x > 0 && ink[idx - 1]) || (x + 1 < sw && ink[idx + 1]) ||
+                        (y > 0 && ink[idx - sw]) || (y + 1 < sh && ink[idx + sw])
+                    if (hasNeighbor) {
+                        if (x < minIx) minIx = x
+                        if (x > maxIx) maxIx = x
+                        if (y < minIy) minIy = y
+                        if (y > maxIy) maxIy = y
+                    }
+                    val yMin = (y - 2).coerceAtLeast(0)
+                    val yMax = (y + 2).coerceAtMost(sh - 1)
+                    val xMin = (x - 2).coerceAtLeast(0)
+                    val xMax = (x + 2).coerceAtMost(sw - 1)
+                    for (yy in yMin..yMax) {
+                        val r2 = yy * sw
+                        for (xx in xMin..xMax) {
+                            val n = r2 + xx
+                            if (!outside[n]) pixels[n] = bg
+                        }
+                    }
+                }
+            }
+        }
+
+        bmp.setPixels(pixels, 0, sw, sx0, sy0, sw, sh)
+
+        if (maxIx > minIx && maxIy > minIy) {
+            val inkL = (sx0 + minIx).toFloat()
+            val inkT = (sy0 + minIy).toFloat()
+            val inkR = (sx0 + maxIx).toFloat()
+            val inkB = (sy0 + maxIy).toFloat()
+            val pad = 4f
+            return RectF(
+                (minOf(rawRect.left, inkL) - pad).coerceAtLeast(sx0.toFloat()),
+                (minOf(rawRect.top, inkT) - pad).coerceAtLeast(sy0.toFloat()),
+                (maxOf(rawRect.right, inkR) + pad).coerceAtMost(sx1.toFloat()),
+                (maxOf(rawRect.bottom, inkB) + pad).coerceAtMost(sy1.toFloat())
+            )
+        }
+        return rawRect
+    }
+
+    private fun fallbackClean(bmp: Bitmap, rawRect: RectF, bg: Int, isRect: Boolean): RectF {
+        val bw = bmp.width.toFloat()
+        val bh = bmp.height.toFloat()
+        val rw = rawRect.width()
+        val rh = rawRect.height()
+        val padX = if (isRect) rw * 0.05f + 4f else rw * 0.06f + 4f
+        val padY = if (isRect) rh * 0.06f + 4f else rh * 0.08f + 5f
+        val rect = RectF(
+            (rawRect.left - padX).coerceAtLeast(0f), (rawRect.top - padY).coerceAtLeast(0f),
+            (rawRect.right + padX).coerceAtMost(bw), (rawRect.bottom + padY).coerceAtMost(bh)
+        )
+        val c = Canvas(bmp)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg; style = Paint.Style.FILL }
+        val radius = if (isRect) 4f else minOf(rect.width(), rect.height()) * 0.25f
+        c.drawRoundRect(rect, radius, radius, fill)
+        return rect
+    }
+
     private fun paintBubbles(bmp: Bitmap, bs: List<Bubble>) {
         if (bs.isEmpty()) return
         val bw = bmp.width.toFloat()
         val bh = bmp.height.toFloat()
         val prepared = ArrayList<PreparedBubble>(bs.size)
 
+        // Step 1: Measure boxes & sample true colors before mutating pixels
         for (b in bs) {
             val l = (b.xmin / 1000f * bw).coerceIn(0f, bw)
             val t = (b.ymin / 1000f * bh).coerceIn(0f, bh)
@@ -538,27 +780,23 @@ class Engine(
 
             val rawRect = RectF(l, t, r, bt)
             val bg = cleanBubbleColor(bmp, rawRect, b.isDark)
-
-            val padX = if (b.isRect) (r - l) * 0.03f + 2f else (r - l) * 0.025f + 2f
-            val padY = if (b.isRect) (bt - t) * 0.04f + 2f else (bt - t) * 0.03f + 2f
-            val rect = RectF(
-                (l - padX).coerceAtLeast(0f), (t - padY).coerceAtLeast(0f),
-                (r + padX).coerceAtMost(bw), (bt + padY).coerceAtMost(bh)
-            )
-            val radius = if (b.isRect) 4f else minOf(rect.width(), rect.height()) * 0.44f
             val textColor = if (lumOf(bg) > 130) Color.rgb(14, 14, 18) else Color.WHITE
             val text = if (p.lang.latin) b.text.uppercase() else b.text
-            prepared.add(PreparedBubble(rect, bg, radius, textColor, text, b.isRect))
+            prepared.add(PreparedBubble(rawRect, bg, textColor, text, b.isRect))
         }
 
-        val c = Canvas(bmp)
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        for (pb in prepared) {
-            fill.color = pb.bg
-            c.drawRoundRect(pb.rect, pb.radius, pb.radius, fill)
+        // Step 2: Clean all bubbles via bounded flood-fill so ZERO original English remains
+        for (i in prepared.indices) {
+            val pb = prepared[i]
+            val others = ArrayList<RectF>(prepared.size)
+            for (j in prepared.indices) if (j != i) others.add(prepared[j].rawRect)
+            pb.cleanRect = smartCleanBubble(bmp, pb.rawRect, pb.bg, pb.isRect, others)
         }
+
+        // Step 3: Typeset all translated dialogue on top
+        val c = Canvas(bmp)
         for (pb in prepared) {
-            drawFit(c, pb.text, pb.rect, pb.textColor, pb.isRect)
+            drawFit(c, pb.text, pb.cleanRect, pb.textColor, pb.isRect)
         }
     }
 
@@ -574,13 +812,13 @@ class Engine(
             this.color = color
             typeface = if (p.lang.latin) comicTypeface else Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
-        val padFrac = if (isRect) 0.92f else 0.85f
+        val padFrac = if (isRect) 0.94f else 0.88f
         val availW = (r.width() * padFrac).toInt().coerceAtLeast(16)
         val availH = (r.height() * padFrac).coerceAtLeast(14f)
         val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
 
         var lo = 7f
-        var hi = minOf(availH * 0.55f, 52f).coerceAtLeast(10f)
+        var hi = minOf(availH * 0.55f, 54f).coerceAtLeast(10f)
         var best = lo
         repeat(10) {
             val mid = (lo + hi) / 2f
