@@ -65,7 +65,7 @@ object Repo {
         get() = prefs.getString("key", "") ?: ""
         set(v) { prefs.edit().putString("key", v).apply() }
     var model: String
-        get() = prefs.getString("model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
+        get() = prefs.getString("model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
         set(v) { prefs.edit().putString("model", v).apply() }
     var theme: String
         get() = prefs.getString("theme", "system") ?: "system"

@@ -203,7 +203,7 @@ private fun SettingsDialog(onDismiss: () -> Unit) {
                 Spacer(Modifier.height(16.dp))
                 Text("MODEL", fontSize = 11.sp, letterSpacing = 0.8.sp, color = pal.mu)
                 Spacer(Modifier.height(8.dp))
-                Seg(listOf("gemini-2.5-flash" to "2.5 Flash", "gemini-2.5-pro" to "2.5 Pro"), model) { model = it }
+                Seg(listOf("gemini-3.5-flash-lite" to "3.5 Flash-Lite", "gemini-2.5-pro" to "2.5 Pro"), model) { model = it }
             }
         },
         confirmButton = {
