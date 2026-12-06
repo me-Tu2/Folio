@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -26,8 +27,10 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -55,6 +58,123 @@ object OverlayBus {
     @Volatile var tone: Tone = Tone.DESI
 }
 
+/** Interactive full-screen overlay ImageView supporting 4x pinch-zoom, double-tap zoom, pan, and 1x tap/swipe dismiss. */
+private class ZoomableOverlayView(
+    context: Context,
+    private val onDismiss: () -> Unit
+) : ImageView(context) {
+    private val drawMatrix = Matrix()
+    private val vals = FloatArray(9)
+    private var curScale = 1f
+    private var lastScaleTime = 0L
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val target = (curScale * detector.scaleFactor).coerceIn(1f, 4f)
+            if (target <= 1.02f) {
+                resetTransform()
+            } else {
+                val factor = target / curScale
+                curScale = target
+                drawMatrix.postScale(factor, factor, detector.focusX, detector.focusY)
+                clampAndApply()
+            }
+            lastScaleTime = System.currentTimeMillis()
+            return true
+        }
+    })
+
+    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (curScale > 1.05f) {
+                resetTransform()
+            } else {
+                val target = 2.4f
+                val factor = target / curScale
+                curScale = target
+                drawMatrix.postScale(factor, factor, e.x, e.y)
+                clampAndApply()
+            }
+            return true
+        }
+
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            if (System.currentTimeMillis() - lastScaleTime < 280L) return true
+            if (curScale <= 1.05f) {
+                onDismiss()
+            }
+            return true
+        }
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+            if (scaleDetector.isInProgress) return true
+            if (curScale > 1.05f) {
+                drawMatrix.postTranslate(-distanceX, -distanceY)
+                clampAndApply()
+            }
+            return true
+        }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+            if (System.currentTimeMillis() - lastScaleTime < 280L) return true
+            if (curScale <= 1.05f && (abs(velocityY) > 1200f || abs(velocityX) > 1200f)) {
+                onDismiss()
+            }
+            return true
+        }
+    })
+
+    init {
+        scaleType = ScaleType.MATRIX
+    }
+
+    fun showBitmap(bmp: Bitmap) {
+        setImageBitmap(bmp)
+        resetTransform()
+        post { resetTransform() }
+    }
+
+    fun resetTransform() {
+        drawMatrix.reset()
+        val d = drawable
+        if (d != null && width > 0 && height > 0 && d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+            drawMatrix.setScale(
+                width.toFloat() / d.intrinsicWidth.toFloat(),
+                height.toFloat() / d.intrinsicHeight.toFloat()
+            )
+        }
+        curScale = 1f
+        imageMatrix = drawMatrix
+    }
+
+    private fun clampAndApply() {
+        val d = drawable ?: return
+        if (width <= 0 || height <= 0) return
+        drawMatrix.getValues(vals)
+        val contentW = d.intrinsicWidth * vals[Matrix.MSCALE_X]
+        val contentH = d.intrinsicHeight * vals[Matrix.MSCALE_Y]
+        val minTx = (width - contentW).coerceAtMost(0f)
+        val minTy = (height - contentH).coerceAtMost(0f)
+        vals[Matrix.MTRANS_X] = vals[Matrix.MTRANS_X].coerceIn(minTx, 0f)
+        vals[Matrix.MTRANS_Y] = vals[Matrix.MTRANS_Y].coerceIn(minTy, 0f)
+        drawMatrix.setValues(vals)
+        imageMatrix = drawMatrix
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (curScale <= 1.02f) resetTransform() else clampAndApply()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        gestureDetector.onTouchEvent(event)
+        return true
+    }
+}
+
 class OverlayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -64,7 +184,7 @@ class OverlayService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
-    private var overlayView: ImageView? = null
+    private var overlayView: ZoomableOverlayView? = null
     private var overlayBitmap: Bitmap? = null
     private var overlayVisible = false
 
@@ -110,7 +230,7 @@ class OverlayService : Service() {
                 setupProjection(resCode, projData)
                 setupViews()
                 OverlayBus.running.value = true
-                Toast.makeText(this, "Folio Side-Tab ON · Kisi bhi app mein tap karo", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Folio Side-Tab ON \u00B7 Kisi bhi app mein tap karo", Toast.LENGTH_SHORT).show()
             }
         }
         return START_NOT_STICKY
@@ -136,7 +256,7 @@ class OverlayService : Service() {
         val notif: Notification = NotificationCompat.Builder(this, "folio_overlay")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("Folio Side-Tab Active")
-            .setContentText("Tap side-tab to translate · Long-press tab to close")
+            .setContentText("Tap side-tab to translate \u00B7 Long-press tab to close")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(0, "Stop", stopIntent)
@@ -198,16 +318,9 @@ class OverlayService : Service() {
     private fun setupViews() {
         removeViews()
 
-        // 1. Full-screen translated overlay (pixel-aligned, hidden until translation completes)
-        val imgView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_XY
+        // 1. Zoomable full-screen translated overlay
+        val imgView = ZoomableOverlayView(this) { dismissOverlay() }.apply {
             visibility = View.GONE
-            setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN) {
-                    dismissOverlay()
-                }
-                true
-            }
         }
         val ovParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -226,7 +339,7 @@ class OverlayService : Service() {
         wm.addView(imgView, ovParams)
         overlayView = imgView
 
-        // 2. Slim Matte-Glass Floating Side-Tab Pill
+        // 2. Slim Matte-Glass Floating Side-Tab Pill (sits above overlay so X closes anytime)
         val tabW = dp(38)
         val tabH = dp(62)
         val container = FrameLayout(this).apply {
@@ -349,6 +462,7 @@ class OverlayService : Service() {
 
     private fun setBusyUi(isBusy: Boolean) {
         busy = isBusy
+        tabLabel?.text = if (overlayVisible) "\u2715" else "\u6587A"
         tabLabel?.visibility = if (isBusy) View.GONE else View.VISIBLE
         tabSpinner?.visibility = if (isBusy) View.VISIBLE else View.GONE
         val dockRight = (tabParams?.x ?: screenW) > (screenW / 2)
@@ -361,6 +475,7 @@ class OverlayService : Service() {
         overlayView?.setImageBitmap(null)
         overlayBitmap?.recycle()
         overlayBitmap = null
+        tabLabel?.text = "\u6587A"
     }
 
     private fun onTabTapped() {
@@ -381,7 +496,6 @@ class OverlayService : Service() {
             setBusyUi(true)
             var captured: Bitmap? = null
             try {
-                // Drain any stale frame, hide our tab so it's not captured, and grab a fresh frame
                 try { imageReader?.acquireLatestImage()?.close() } catch (_: Exception) { }
                 tabContainer?.visibility = View.INVISIBLE
                 delay(150L)
@@ -436,9 +550,10 @@ class OverlayService : Service() {
                     overlayBitmap?.recycle()
                     overlayBitmap = bmp
                     captured = null
-                    overlayView?.setImageBitmap(bmp)
+                    overlayView?.showBitmap(bmp)
                     overlayView?.visibility = View.VISIBLE
                     overlayVisible = true
+                    tabLabel?.text = "\u2715"
                 } else {
                     bmp.recycle()
                     captured = null
@@ -449,7 +564,7 @@ class OverlayService : Service() {
                 captured?.recycle()
                 val msg = e.message.orEmpty()
                 val shortMsg = when {
-                    msg.contains("429") -> "Rate limit · 10 second ruk kar tap karo"
+                    msg.contains("429") -> "Rate limit \u00B7 10 second ruk kar tap karo"
                     msg.contains("Network", true) -> "Internet check karo"
                     else -> msg.take(60).ifBlank { "Translation fail hui, dobara tap karo" }
                 }

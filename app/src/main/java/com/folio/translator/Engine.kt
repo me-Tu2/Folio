@@ -460,7 +460,7 @@ class Engine(
 
     /** Fast 1-pass screen translation for the Floating Side-Tab overlay. */
     suspend fun translateScreenBitmap(bmp: Bitmap): Int = withContext(Dispatchers.IO) {
-        val raw = gem.generate(mangaPrompt(neutral = false, screenOverlay = true), toApiJpeg(bmp, 1300, 86), true)
+        val raw = gem.generate(mangaPrompt(neutral = false, screenOverlay = true), toApiJpeg(bmp, 1500, 84), true)
         val bubbles = parseBubbles(raw)
         if (bubbles.isEmpty()) return@withContext 0
         paintBubbles(bmp, bubbles).size
@@ -662,7 +662,9 @@ class Engine(
                         val area = w.toDouble() * h.toDouble()
                         val ratio = maxOf(w.toDouble() / h, h.toDouble() / w)
                         val ratioPenalty = if (ratio > 6.5) 0.45 else 1.0
-                        val score = area * ratioPenalty / (1.0 + dist * 0.9)
+                        val containsCenter = (targetCx >= left && targetCx <= right && targetCy >= topY && targetCy <= y)
+                        val centerBoost = if (containsCenter) 10.0 else 1.0
+                        val score = area * ratioPenalty * centerBoost / (1.0 + dist * 3.5)
                         if (score > bestScore) {
                             bestScore = score
                             bestL = left
@@ -893,9 +895,28 @@ class Engine(
 
         bmp.setPixels(pixels, 0, sw, sx0, sy0, sw, sh)
 
-        val interior = BooleanArray(totalPx) { idx -> !outside[idx] && !blocked[idx] }
-        val targetCx = (sumIx / inkCount).toFloat()
-        val targetCy = (sumIy / inkCount).toFloat()
+        val padClampX = maxOf(14f, rw * 0.16f)
+        val padClampY = maxOf(14f, rh * 0.24f)
+        val cL = ((rawRect.left - padClampX).toInt() - sx0).coerceIn(0, sw - 1)
+        val cT = ((rawRect.top - padClampY).toInt() - sy0).coerceIn(0, sh - 1)
+        val cR = ((rawRect.right + padClampX).toInt() - sx0).coerceIn(cL, sw - 1)
+        val cB = ((rawRect.bottom + padClampY).toInt() - sy0).coerceIn(cT, sh - 1)
+        val interior = BooleanArray(totalPx) { idx ->
+            val x = idx % sw
+            val y = idx / sw
+            !outside[idx] && !blocked[idx] && x in cL..cR && y in cT..cB
+        }
+        var cInkSumX = 0.0
+        var cInkSumY = 0.0
+        var cInkCnt = 0
+        for (y in cT..cB) {
+            val row = y * sw
+            for (x in cL..cR) {
+                if (ink[row + x]) { cInkSumX += x; cInkSumY += y; cInkCnt++ }
+            }
+        }
+        val targetCx = if (cInkCnt >= 8) (cInkSumX / cInkCnt).toFloat() else (rawRect.centerX() - sx0)
+        val targetCy = if (cInkCnt >= 8) (cInkSumY / cInkCnt).toFloat() else (rawRect.centerY() - sy0)
         val primaryMargin = if (isRect) {
             (minOf(rw, rh) * 0.035f).toInt().coerceIn(5, 12)
         } else {
