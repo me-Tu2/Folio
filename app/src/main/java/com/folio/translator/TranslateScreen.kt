@@ -1,5 +1,12 @@
 package com.folio.translator
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
@@ -21,11 +28,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -33,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,10 +72,27 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val docs by Repo.docs.collectAsState()
     val job by JobBus.state.collectAsState()
+    val overlayActive by OverlayBus.running.collectAsState()
     val doc = docs.firstOrNull { it.id == f.docId }
     var err by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+
+    // Keep live Side-Tab preferences synced if user changes format/lang/tone
+    LaunchedEffect(f.mode, f.lang, f.tone) {
+        OverlayBus.mode = f.mode
+        OverlayBus.lang = f.lang
+        OverlayBus.tone = f.tone
+    }
+
+    val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            err = null
+            OverlayService.start(ctx, res.resultCode, res.data!!, f.mode, f.lang, f.tone)
+        } else {
+            err = "Screen capture permission cancelled."
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -82,6 +109,29 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
             }
             busy = false
         }
+    }
+
+    fun toggleSideTab() {
+        if (overlayActive) {
+            OverlayService.stop(ctx)
+            return
+        }
+        if (Repo.apiKey.isBlank()) {
+            err = "Add your Gemini API key in Library \u2192 Settings first."
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(ctx)) {
+            err = "Allow \u2018Display over other apps\u2019 for Folio, then tap Enable again."
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${ctx.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
+            return
+        }
+        err = null
+        val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        captureLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     fun start() {
@@ -102,7 +152,59 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Title("Translate")
-        Text("Full PDF, page by page", fontSize = 13.sp, color = pal.mu)
+        Text("Full PDF or live screen overlay", fontSize = 13.sp, color = pal.mu)
+
+        // Floating Side-Tab Card (Cross-App Screen Translator)
+        Spacer(Modifier.height(16.dp))
+        val cardShape = RoundedCornerShape(16.dp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(if (overlayActive) pal.ac2 else pal.sf)
+                .border(1.dp, if (overlayActive) pal.ac.copy(alpha = 0.55f) else pal.bd, cardShape)
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(if (overlayActive) pal.ac.copy(alpha = 0.2f) else pal.ac2),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Outlined.Translate, null, tint = pal.ac, modifier = Modifier.size(19.dp))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Floating Side-Tab", fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                Text(
+                    if (overlayActive) "Active \u00B7 Open any comic app & tap \u6587A"
+                    else "1-tap translate inside Chrome, Webtoon & apps",
+                    fontSize = 11.5.sp,
+                    color = pal.mu,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Box(
+                Modifier
+                    .pressClick { toggleSideTab() }
+                    .clip(CircleShape)
+                    .background(if (overlayActive) pal.sf else pal.ac)
+                    .border(1.dp, if (overlayActive) pal.ac else pal.ac, CircleShape)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (overlayActive) "Stop" else "Enable",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (overlayActive) pal.ac else pal.bg
+                )
+            }
+        }
 
         when (val s = job) {
             is JobState.Idle -> {

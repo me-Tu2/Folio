@@ -105,8 +105,8 @@ class Engine(
     private val gem: Gemini,
     private val onUpdate: (done: Int, total: Int, status: String) -> Unit
 ) {
-    private val doc = Repo.doc(p.docId)!!
-    private val dir = File(ctx.filesDir, "jobs/${p.dirName()}").apply { mkdirs() }
+    private val doc by lazy { Repo.doc(p.docId)!! }
+    private val dir by lazy { File(ctx.filesDir, "jobs/${p.dirName()}").apply { mkdirs() } }
     private val total = p.to - p.from + 1
     private var done = 0
 
@@ -458,7 +458,18 @@ class Engine(
         append("If EVERY speech bubble and narration box is already translated, return [].")
     }
 
-    private fun mangaPrompt(neutral: Boolean): String = buildString {
+    /** Fast 1-pass screen translation for the Floating Side-Tab overlay. */
+    suspend fun translateScreenBitmap(bmp: Bitmap): Int = withContext(Dispatchers.IO) {
+        val raw = gem.generate(mangaPrompt(neutral = false, screenOverlay = true), toApiJpeg(bmp, 1300, 86), true)
+        val bubbles = parseBubbles(raw)
+        if (bubbles.isEmpty()) return@withContext 0
+        paintBubbles(bmp, bubbles).size
+    }
+
+    private fun mangaPrompt(neutral: Boolean, screenOverlay: Boolean = false): String = buildString {
+        if (screenOverlay) {
+            append("IMPORTANT: This is a live Android phone screenshot of another app. IGNORE phone status bar (clock, battery, network icons), Android navigation bar, app headers, menus, and UI buttons—detect and translate ONLY the comic/manga speech bubbles, thought bubbles, and narration caption boxes.\n")
+        }
         if (neutral) {
             append("Perform accurate OCR and translation for every English speech bubble and narration caption box in this fictional comic image.\n")
             append("Detect ALL speech balloons, chained bubbles, colored caption boxes, and handwritten/italic narration boxes—even small ones. Ignore giant sound effects.\n")
