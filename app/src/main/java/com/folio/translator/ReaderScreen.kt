@@ -138,28 +138,49 @@ class PdfReader(file: File, private val widthPx: Int) : Closeable {
 
     fun ratio(i: Int): Float = ratios.getOrElse(i) { 0.7f }.coerceIn(0.05f, 5f)
 
+    private val hiResCache = object : LruCache<Int, Bitmap>(80 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
+    }
+
+    private fun renderAt(i: Int, targetPortrait: Int, targetWide: Int, maxDim: Int, cap: Long): Bitmap {
+        check(!closed) { "closed" }
+        val pg = r.openPage(i)
+        try {
+            val isWide = pg.width > pg.height * 1.05f
+            var w = if (isWide) maxOf(widthPx, targetWide) else maxOf(widthPx, targetPortrait)
+            var h = (w * pg.height.toFloat() / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+            if (w > maxDim || h > maxDim) {
+                val sc = maxDim.toFloat() / maxOf(w, h)
+                w = (w * sc).toInt().coerceAtLeast(1)
+                h = (h * sc).toInt().coerceAtLeast(1)
+            }
+            if (w.toLong() * h > cap) {
+                val sc = Math.sqrt(cap.toDouble() / (w.toLong() * h))
+                w = (w * sc).toInt().coerceAtLeast(1)
+                h = (h * sc).toInt().coerceAtLeast(1)
+            }
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(android.graphics.Color.WHITE)
+            pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            return bmp
+        } finally {
+            pg.close()
+        }
+    }
+
     suspend fun page(i: Int): Bitmap = cache.get(i) ?: lock.withLock {
         cache.get(i) ?: withContext(Dispatchers.IO) {
-            check(!closed) { "closed" }
-            val pg = r.openPage(i)
-            try {
-                val isWide = pg.width > pg.height * 1.1f
-                var w = if (isWide) maxOf(widthPx, 2400) else maxOf(widthPx, 1900)
-                var h = (w * pg.height.toFloat() / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
-                val cap = 6_500_000L
-                if (w.toLong() * h > cap) {
-                    val s = Math.sqrt(cap.toDouble() / (w.toLong() * h))
-                    w = (w * s).toInt().coerceAtLeast(1)
-                    h = (h * s).toInt().coerceAtLeast(1)
-                }
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(android.graphics.Color.WHITE)
-                pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                cache.put(i, bmp)
-                bmp
-            } finally {
-                pg.close()
-            }
+            val bmp = renderAt(i, 1600, 2200, 2600, 4_800_000L)
+            cache.put(i, bmp)
+            bmp
+        }
+    }
+
+    suspend fun hiResPage(i: Int): Bitmap = hiResCache.get(i) ?: lock.withLock {
+        hiResCache.get(i) ?: withContext(Dispatchers.IO) {
+            val bmp = renderAt(i, 2400, 3400, 3400, 9_500_000L)
+            hiResCache.put(i, bmp)
+            bmp
         }
     }
 
@@ -963,7 +984,7 @@ private fun PdfReaderBody(
                 userScrollEnabled = scale <= 1.02f,
                 modifier = Modifier.fillMaxSize()
             ) { i ->
-                PageView(reader, i, Modifier.fillMaxSize(), ContentScale.Fit, colorFilter)
+                PageView(reader, i, Modifier.fillMaxSize(), ContentScale.Fit, colorFilter, wantHiRes = (scale > 1.25f && i == cur))
             }
         } else {
             val ls = rememberLazyListState(initialFirstVisibleItemIndex = initial)
@@ -983,7 +1004,7 @@ private fun PdfReaderBody(
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(reader.count) { i ->
-                    PageView(reader, i, Modifier.fillMaxWidth().aspectRatio(reader.ratio(i)), ContentScale.FillWidth, colorFilter)
+                    PageView(reader, i, Modifier.fillMaxWidth().aspectRatio(reader.ratio(i)), ContentScale.FillWidth, colorFilter, wantHiRes = (scale > 1.25f && (i == cur || i == cur + 1)))
                 }
             }
         }
@@ -991,12 +1012,18 @@ private fun PdfReaderBody(
 }
 
 @Composable
-private fun PageView(reader: PdfReader, i: Int, modifier: Modifier, scale: ContentScale, colorFilter: ColorFilter?) {
+private fun PageView(reader: PdfReader, i: Int, modifier: Modifier, scale: ContentScale, colorFilter: ColorFilter?, wantHiRes: Boolean = false) {
     val pal = LocalPal.current
     val bmp by produceState<Bitmap?>(null, reader, i) {
         value = try { reader.page(i) } catch (e: Exception) { null }
     }
-    val b = bmp
+    val hdBmp by produceState<Bitmap?>(null, reader, i, wantHiRes) {
+        value = if (wantHiRes) {
+            delay(120)
+            try { reader.hiResPage(i) } catch (e: Exception) { null }
+        } else null
+    }
+    val b = hdBmp ?: bmp
     if (b != null) Image(bitmap = b.asImageBitmap(), contentDescription = null, modifier = modifier, contentScale = scale, colorFilter = colorFilter, filterQuality = FilterQuality.High)
     else Box(modifier.background(pal.sf))
 }
