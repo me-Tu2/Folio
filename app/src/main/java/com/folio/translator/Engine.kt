@@ -92,7 +92,8 @@ class Engine(
         try {
             for (pg in p.from..p.to) {
                 ensureActive()
-                if (!marker(pg).exists()) {
+                val alreadyDone = marker(pg).exists()
+                if (!alreadyDone) {
                     onUpdate(
                         done, total,
                         if (p.mode == Mode.MANGA) "Page $pg \u00B7 detecting bubbles & typesetting" else "Page $pg \u00B7 translating text"
@@ -101,6 +102,9 @@ class Engine(
                 }
                 done++
                 onUpdate(done, total, "Page $pg done")
+                if (!alreadyDone && pg < p.to) {
+                    delay(3500L)
+                }
             }
             onUpdate(done, total, "Building PDF\u2026")
             val out = File(ctx.cacheDir, "out_${p.docId}.pdf")
@@ -114,16 +118,26 @@ class Engine(
     }
 
     private suspend fun retry(pg: Int, block: suspend () -> Unit) {
-        var wait = 3000L
-        for (attempt in 1..5) {
+        var wait = 4000L
+        val maxAttempts = 8
+        for (attempt in 1..maxAttempts) {
             try {
                 block()
                 return
             } catch (e: GeminiException) {
-                if (!e.retryable || attempt == 5) throw e
-                onUpdate(done, total, "Connection issue, retrying page $pg ($attempt/5)\u2026")
-                delay(wait)
-                wait = minOf(wait * 2, 60000L)
+                if (!e.retryable || attempt == maxAttempts) throw e
+                val msg = e.message.orEmpty()
+                val isRateLimit = msg.contains("429") || msg.contains("quota", true) || msg.contains("RESOURCE_EXHAUSTED", true)
+                val sleepMs = if (isRateLimit) maxOf(wait, 20000L) else wait
+                val label = when {
+                    isRateLimit -> "Rate limit · cooling down ${sleepMs / 1000}s ($attempt/$maxAttempts)…"
+                    msg.contains("503") || msg.contains("500") -> "Server busy · retrying in ${sleepMs / 1000}s ($attempt/$maxAttempts)…"
+                    msg.contains("JSON", true) || msg.contains("Unreadable", true) -> "Retrying page $pg output ($attempt/$maxAttempts)…"
+                    else -> "Network hiccup · retrying in ${sleepMs / 1000}s ($attempt/$maxAttempts)…"
+                }
+                onUpdate(done, total, label)
+                delay(sleepMs)
+                wait = minOf(sleepMs + 10000L, 60000L)
             }
         }
     }
@@ -184,7 +198,7 @@ class Engine(
 
     // ---------- MANGA mode ----------
     private suspend fun mangaPage(r: PdfRenderer, pg: Int) {
-        val full = render(r, pg, 1200)
+        val full = render(r, pg, 1150)
         try {
             val w = full.width
             val h = full.height
@@ -209,6 +223,7 @@ class Engine(
                 heights.add(hh)
                 y += hh
                 idx++
+                if (y < h) delay(2500L)
             }
             pn(pg, ".ok").writeText("$w|" + heights.joinToString(","))
         } finally {
@@ -217,19 +232,21 @@ class Engine(
     }
 
     private suspend fun processSlice(slice: Bitmap) {
-        val bubbles = parseBubbles(gem.generate(mangaPrompt(), slice.toJpeg(90), true))
-        if (bubbles.isNotEmpty() || slice.height < 650) {
-            paintBubbles(slice, bubbles)
+        val raw = gem.generate(mangaPrompt(), slice.toJpeg(88), true)
+        // Only run half-page rescue if API returned completely blank (filter block), NOT when it explicitly returned []
+        if (raw.isNotBlank() || slice.height < 650) {
+            paintBubbles(slice, parseBubbles(raw))
             return
         }
-        // Rescue pass: split into top and bottom halves if full slice returned empty
         val mid = slice.height / 2
         val c = Canvas(slice)
-        listOf(0 to mid, mid to (slice.height - mid)).forEach { (startY, partH) ->
+        listOf(0 to mid, mid to (slice.height - mid)).forEachIndexed { idx, (startY, partH) ->
             currentCoroutineContext().ensureActive()
+            if (idx > 0) delay(2500L)
             val sub = Bitmap.createBitmap(slice, 0, startY, slice.width, partH)
             try {
-                val subBubbles = parseBubbles(gem.generate(mangaPrompt(), sub.toJpeg(90), true))
+                val subRaw = gem.generate(mangaPrompt(), sub.toJpeg(88), true)
+                val subBubbles = parseBubbles(subRaw)
                 if (subBubbles.isNotEmpty()) {
                     paintBubbles(sub, subBubbles)
                     c.drawBitmap(sub, 0f, startY.toFloat(), null)
@@ -254,18 +271,31 @@ class Engine(
         } else {
             append("- \"translation\": Clean, natural, punchy conversational dialogue in ${p.lang.instruction} ")
         }
-        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible, Batman, Doom in English where natural.\n")
+        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible, Spider-Man, Kraven, Batman, Doom in English where natural.\n")
         append("Return ONLY a valid JSON array. If there is no dialogue, return [].")
     }
 
     private fun parseBubbles(s: String): List<Bubble> {
-        val t = s.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        if (t.isEmpty()) return emptyList()
+        val cleaned = s.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        if (cleaned.isEmpty() || cleaned == "[]") return emptyList()
         try {
-            val arr = if (t.startsWith("[")) JSONArray(t) else (JSONObject(t).optJSONArray("bubbles") ?: JSONArray())
+            val arr = when {
+                cleaned.startsWith("[") -> JSONArray(cleaned)
+                cleaned.contains("[") && cleaned.contains("]") -> {
+                    val start = cleaned.indexOf('[')
+                    val end = cleaned.lastIndexOf(']')
+                    if (end > start) JSONArray(cleaned.substring(start, end + 1)) else JSONArray()
+                }
+                cleaned.startsWith("{") -> JSONObject(cleaned).optJSONArray("bubbles") ?: JSONArray()
+                else -> throw IllegalArgumentException("Not JSON")
+            }
             val out = ArrayList<Bubble>()
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                val o = arr.optJSONObject(i) ?: continue
                 val b = o.optJSONArray("box") ?: continue
                 val tr = o.optString("translation")
                 if (b.length() < 4 || tr.isBlank()) continue
@@ -281,7 +311,7 @@ class Engine(
             }
             return out
         } catch (e: Exception) {
-            throw GeminiException("Unreadable model output", true)
+            throw GeminiException("Unreadable JSON output", true)
         }
     }
 
@@ -339,12 +369,10 @@ class Engine(
 
         val c = Canvas(bmp)
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        // Pass 1: erase all original English bubbles first
         for (pb in prepared) {
             fill.color = pb.bg
             c.drawRoundRect(pb.rect, pb.radius, pb.radius, fill)
         }
-        // Pass 2: draw all translated text on top so neighboring bubbles never cut off text
         for (pb in prepared) {
             drawFit(c, pb.text, pb.rect, pb.textColor, pb.isRect)
         }
