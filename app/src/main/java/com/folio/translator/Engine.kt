@@ -51,6 +51,12 @@ private class Bubble(
     val ymin: Float, val xmin: Float, val ymax: Float, val xmax: Float,
     val text: String, val isDark: Boolean, val isRect: Boolean
 )
+
+private class PreparedBubble(
+    val rect: RectF, val bg: Int, val radius: Float,
+    val textColor: Int, val text: String, val isRect: Boolean
+)
+
 private class Slice(val file: File, val w: Int, val h: Int)
 
 private fun Bitmap.toJpeg(q: Int): ByteArray {
@@ -193,8 +199,7 @@ class Engine(
                 val slice = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888)
                 try {
                     Canvas(slice).drawBitmap(full, 0f, -y.toFloat(), null)
-                    val bubbles = parseBubbles(gem.generate(mangaPrompt(), slice.toJpeg(90), true))
-                    paintBubbles(slice, bubbles)
+                    processSlice(slice)
                     FileOutputStream(pn(pg, String.format(Locale.US, "_s%02d.jpg", idx))).use {
                         slice.compress(Bitmap.CompressFormat.JPEG, 92, it)
                     }
@@ -211,21 +216,45 @@ class Engine(
         }
     }
 
+    private suspend fun processSlice(slice: Bitmap) {
+        val bubbles = parseBubbles(gem.generate(mangaPrompt(), slice.toJpeg(90), true))
+        if (bubbles.isNotEmpty() || slice.height < 650) {
+            paintBubbles(slice, bubbles)
+            return
+        }
+        // Rescue pass: split into top and bottom halves if full slice returned empty
+        val mid = slice.height / 2
+        val c = Canvas(slice)
+        listOf(0 to mid, mid to (slice.height - mid)).forEach { (startY, partH) ->
+            currentCoroutineContext().ensureActive()
+            val sub = Bitmap.createBitmap(slice, 0, startY, slice.width, partH)
+            try {
+                val subBubbles = parseBubbles(gem.generate(mangaPrompt(), sub.toJpeg(90), true))
+                if (subBubbles.isNotEmpty()) {
+                    paintBubbles(sub, subBubbles)
+                    c.drawBitmap(sub, 0f, startY.toFloat(), null)
+                }
+            } finally {
+                sub.recycle()
+            }
+        }
+    }
+
     private fun mangaPrompt(): String = buildString {
-        append("You are an elite manga, manhwa, and comic scanlation translator & typesetter.\n")
-        append("Detect EVERY single English speech bubble, thought bubble, caption/narration box, and status window on this page. ")
-        append("Do NOT miss small bubbles. Ignore giant background sound-effect art and watermarks.\n")
+        append("You are a professional fictional comic, manga, and manhwa translator & typesetter.\n")
+        append("Detect EVERY English speech bubble, thought bubble, caption/narration box, and status window in this comic image. ")
+        append("Never leave bubbles untranslated. Ignore giant background SFX art and watermarks.\n")
         append("For each text block, return a JSON object with:\n")
-        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, tightly enclosing ALL lines of the English text inside the bubble without crossing the outer bubble outline or covering character faces.\n")
+        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, tightly enclosing ONLY the English text inside that bubble without overlapping neighboring bubbles or character art.\n")
         append("- \"dark\": boolean (true if the bubble/box background is black or dark with light text; false if white/light with dark text).\n")
-        append("- \"shape\": \"oval\" for rounded speech/thought bubbles, or \"rect\" for square narration/caption/RPG system boxes.\n")
+        append("- \"shape\": \"oval\" for speech/thought bubbles, or \"rect\" for square narration/caption/RPG system boxes.\n")
         if (p.tone == Tone.DESI) {
             append("- \"translation\": Raw, punchy, expressive desi fan-scanlation style in ${p.lang.instruction} ")
-            append("Match the emotional heat of action comics (dramatic, street-smart, natural slang/energy like Solo Leveling & Berserk scanlations, never stiff or textbook). ")
+            append("Match the dramatic energy of fictional action comics (natural slang/heat, never stiff or textbook). ")
         } else {
             append("- \"translation\": Clean, natural, punchy conversational dialogue in ${p.lang.instruction} ")
         }
-        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible in English where natural.\n")
+        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible, Batman, Doom in English where natural.\n")
         append("Return ONLY a valid JSON array. If there is no dialogue, return [].")
     }
 
@@ -264,8 +293,8 @@ class Engine(
             samples.add(b.getPixel(x.toInt().coerceIn(0, b.width - 1), y.toInt().coerceIn(0, b.height - 1)))
         }
         val m = 2f
-        val stepX = ((r.width() / 12f).coerceAtLeast(3f))
-        val stepY = ((r.height() / 12f).coerceAtLeast(3f))
+        val stepX = (r.width() / 12f).coerceAtLeast(3f)
+        val stepY = (r.height() / 12f).coerceAtLeast(3f)
         var x = r.left - m
         while (x <= r.right + m) { px(x, r.top - m); px(x, r.bottom + m); x += stepX }
         var y = r.top - m
@@ -284,29 +313,40 @@ class Engine(
     }
 
     private fun paintBubbles(bmp: Bitmap, bs: List<Bubble>) {
-        val c = Canvas(bmp)
+        if (bs.isEmpty()) return
         val bw = bmp.width.toFloat()
         val bh = bmp.height.toFloat()
+        val prepared = ArrayList<PreparedBubble>(bs.size)
+
         for (b in bs) {
             val l = b.xmin / 1000f * bw
             val t = b.ymin / 1000f * bh
             val r = b.xmax / 1000f * bw
             val bt = b.ymax / 1000f * bh
             if (r - l < 10f || bt - t < 10f) continue
-            val px = (r - l) * 0.08f + 5f
-            val py = (bt - t) * 0.10f + 5f
+            val px = (r - l) * 0.04f + 3f
+            val py = (bt - t) * 0.05f + 3f
             val rect = RectF(
                 (l - px).coerceAtLeast(0f), (t - py).coerceAtLeast(0f),
                 (r + px).coerceAtMost(bw), (bt + py).coerceAtMost(bh)
             )
             val bg = cleanBubbleColor(bmp, rect, b.isDark)
-            val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg; style = Paint.Style.FILL }
-            val radius = if (b.isRect) 8f else minOf(rect.width(), rect.height()) * 0.42f
-            c.drawRoundRect(rect, radius, radius, fill)
-
+            val radius = if (b.isRect) 8f else minOf(rect.width(), rect.height()) * 0.38f
             val textColor = if (lumOf(bg) > 140) Color.rgb(14, 14, 18) else Color.WHITE
             val text = if (p.lang.latin) b.text.uppercase() else b.text
-            drawFit(c, text, rect, textColor, b.isRect)
+            prepared.add(PreparedBubble(rect, bg, radius, textColor, text, b.isRect))
+        }
+
+        val c = Canvas(bmp)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        // Pass 1: erase all original English bubbles first
+        for (pb in prepared) {
+            fill.color = pb.bg
+            c.drawRoundRect(pb.rect, pb.radius, pb.radius, fill)
+        }
+        // Pass 2: draw all translated text on top so neighboring bubbles never cut off text
+        for (pb in prepared) {
+            drawFit(c, pb.text, pb.rect, pb.textColor, pb.isRect)
         }
     }
 
@@ -322,7 +362,7 @@ class Engine(
             this.color = color
             typeface = if (p.lang.latin) comicTypeface else Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
-        val padFrac = if (isRect) 0.90f else 0.84f
+        val padFrac = if (isRect) 0.90f else 0.85f
         val availW = (r.width() * padFrac).toInt().coerceAtLeast(16)
         val availH = (r.height() * padFrac).coerceAtLeast(16f)
         val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
