@@ -2,6 +2,9 @@ package com.folio.translator
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -12,18 +15,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 enum class Mode { MANGA, BOOK }
+enum class Tone(val label: String) { DESI("Raw / Desi"), CLEAN("Clean") }
 
 enum class Lang(val label: String, val code: String, val instruction: String) {
     ROMAN_URDU(
         "Roman Urdu", "ur-latn",
-        "Urdu written in Latin (Roman) script, exactly the way people naturally text in everyday conversation. Casual, natural Roman Urdu; not stiff, not formal, not Hindi-ised."
+        "Urdu written in Latin (Roman) script, exactly the way people naturally text in everyday conversation. Casual, natural Roman Urdu; not stiff, not formal."
     ),
     ROMAN_HINDI(
         "Roman Hindi", "hi-latn",
-        "Hindi written in Latin (Roman) script, natural conversational style as people text in daily life."
+        "Hindi written in Latin (Roman) script, natural conversational style as people speak in daily life."
     ),
     ASSAMESE_ROMAN(
         "Assamese Roman", "as-latn",
@@ -72,6 +77,42 @@ object Repo {
         set(v) { prefs.edit().putString("theme", v).apply() }
 
     fun doc(id: String): Doc? = docs.value.firstOrNull { it.id == id }
+
+    fun coverFile(id: String): File =
+        File(File(app.filesDir, "covers").apply { mkdirs() }, "$id.jpg")
+
+    fun ensureCover(d: Doc): File? {
+        val out = coverFile(d.id)
+        if (out.exists() && out.length() > 0L) return out
+        val srcFile = File(d.src)
+        if (!srcFile.exists()) return null
+        return try {
+            ParcelFileDescriptor.open(srcFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                val r = PdfRenderer(pfd)
+                try {
+                    if (r.pageCount == 0) return null
+                    val pg = r.openPage(0)
+                    try {
+                        val w = 420
+                        val rawH = (w * pg.height.toFloat() / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+                        val h = rawH.coerceIn(220, 620)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        val matrix = if (rawH > 620) {
+                            val s = w.toFloat() / pg.width.coerceAtLeast(1)
+                            Matrix().apply { setScale(s, s) }
+                        } else null
+                        pg.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 86, it) }
+                        bmp.recycle()
+                        out
+                    } finally { pg.close() }
+                } finally { r.close() }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     @Synchronized
     fun update(f: (List<Doc>) -> List<Doc>) {
@@ -135,6 +176,7 @@ object Repo {
             Mode.BOOK
         }
         val doc = Doc(id, name.removeSuffix(".pdf").removeSuffix(".PDF"), pages, f.path, mode)
+        ensureCover(doc)
         update { it + doc }
         return doc
     }
@@ -142,6 +184,7 @@ object Repo {
     fun delete(id: String) {
         val d = doc(id) ?: return
         File(d.src).delete()
+        coverFile(id).delete()
         d.outPath?.let { File(it).delete() }
         File(app.filesDir, "jobs").listFiles()?.filter { it.name.startsWith("${id}_") }?.forEach { it.deleteRecursively() }
         update { l -> l.filter { it.id != id } }

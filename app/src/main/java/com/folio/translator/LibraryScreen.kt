@@ -1,7 +1,10 @@
 package com.folio.translator
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +23,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DarkMode
@@ -32,9 +38,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -42,6 +49,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -50,8 +59,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.lazy.items
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -90,7 +99,7 @@ fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
         } else if (grid) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
-                contentPadding = PaddingValues(20.dp, 16.dp, 20.dp, 24.dp),
+                contentPadding = PaddingValues(20.dp, 16.dp, 20.dp, 108.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
@@ -103,14 +112,14 @@ fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
                 }
             }
         } else {
-            LazyColumn(contentPadding = PaddingValues(20.dp, 16.dp, 20.dp, 24.dp)) {
+            LazyColumn(contentPadding = PaddingValues(20.dp, 16.dp, 20.dp, 108.dp)) {
                 items(docs, key = { it.id }) { d ->
                     Column(Modifier.fillMaxWidth()) {
                         Row(
                             Modifier.fillMaxWidth().pressClick(onLong = { del = d }) { onOpen(d.id) }.padding(vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Cover(d, Modifier.width(44.dp).aspectRatio(3f / 4f), true)
+                            Cover(d, Modifier.width(46.dp).aspectRatio(3f / 4f), true)
                             Spacer(Modifier.width(14.dp))
                             Box(Modifier.weight(1f)) { Meta(d) }
                         }
@@ -137,16 +146,55 @@ fun LibraryScreen(onOpen: (String) -> Unit, onTheme: () -> Unit) {
 @Composable
 private fun Cover(d: Doc, modifier: Modifier, small: Boolean) {
     val pal = LocalPal.current
-    val shape = RoundedCornerShape(if (small) 6.dp else 10.dp)
+    val shape = RoundedCornerShape(if (small) 7.dp else 12.dp)
+    val bmp by produceState<Bitmap?>(null, d.id, d.src) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val f = Repo.ensureCover(d)
+                if (f != null && f.exists()) BitmapFactory.decodeFile(f.path) else null
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
     Box(
-        modifier.clip(shape).background(COVERS[abs(d.id.hashCode()) % COVERS.size])
-            .border(1.dp, pal.bd, shape).padding(if (small) 0.dp else 14.dp),
-        contentAlignment = Alignment.BottomStart
+        modifier
+            .clip(shape)
+            .background(COVERS[abs(d.id.hashCode()) % COVERS.size])
+            .border(1.dp, pal.bd, shape)
     ) {
-        if (!small) {
-            Column {
+        val img = bmp
+        if (img != null) {
+            Image(
+                bitmap = img.asImageBitmap(),
+                contentDescription = d.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (!small) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xA6131312))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        if (d.suggested == Mode.MANGA) "COMIC" else "BOOK",
+                        fontSize = 9.sp,
+                        letterSpacing = 0.7.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFF2F0EA)
+                    )
+                }
+            }
+        } else if (!small) {
+            Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
                 Text(
-                    if (d.suggested == Mode.MANGA) "MANHWA" else "BOOK",
+                    if (d.suggested == Mode.MANGA) "COMIC" else "BOOK",
                     fontSize = 10.sp, letterSpacing = 0.8.sp, color = Color(0xB3F2F0EA)
                 )
                 Spacer(Modifier.height(8.dp))

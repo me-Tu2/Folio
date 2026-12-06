@@ -43,7 +43,8 @@ class TranslationService : Service() {
                 val p = JobParams(
                     it0.getStringExtra("docId")!!, it0.getStringExtra("title") ?: "",
                     Mode.valueOf(it0.getStringExtra("mode")!!), Lang.valueOf(it0.getStringExtra("lang")!!),
-                    it0.getIntExtra("from", 1), it0.getIntExtra("to", 1)
+                    it0.getIntExtra("from", 1), it0.getIntExtra("to", 1),
+                    Tone.valueOf(it0.getStringExtra("tone") ?: Tone.DESI.name)
                 )
                 begin(p)
             }
@@ -72,7 +73,7 @@ class TranslationService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "folio:translate").apply { acquire(6 * 60 * 60 * 1000L) }
 
         job = scope.launch {
-            val jobDir = File(filesDir, "jobs/${p.docId}_${p.mode.name}_${p.lang.code}")
+            val jobDir = File(filesDir, "jobs/${p.dirName()}")
             try {
                 val engine = Engine(applicationContext, p, Gemini(Repo.apiKey, Repo.model)) { d, t, s ->
                     lastDone = d; lastTotal = t
@@ -150,6 +151,7 @@ class TranslationService : Service() {
                 .putExtra("docId", p.docId).putExtra("title", p.title)
                 .putExtra("mode", p.mode.name).putExtra("lang", p.lang.name)
                 .putExtra("from", p.from).putExtra("to", p.to)
+                .putExtra("tone", p.tone.name)
             ContextCompat.startForegroundService(ctx, i)
         }
 

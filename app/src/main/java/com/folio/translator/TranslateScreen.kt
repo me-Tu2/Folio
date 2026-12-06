@@ -96,7 +96,7 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
             if (a < 1 || b > d.pages || a > b) { err = "Page range must be between 1 and ${d.pages}."; return }
         }
         err = null
-        TranslationService.start(ctx, JobParams(d.id, d.title, f.mode, f.lang, a, b))
+        TranslationService.start(ctx, JobParams(d.id, d.title, f.mode, f.lang, a, b, f.tone))
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
@@ -143,9 +143,9 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                 }
 
                 Lbl("Mode")
-                Seg(listOf("MANGA" to "Manga / Manhwa", "BOOK" to "Book / Text"), f.mode.name) { f.mode = Mode.valueOf(it) }
+                Seg(listOf("MANGA" to "Manga / Comic", "BOOK" to "Book / Text"), f.mode.name) { f.mode = Mode.valueOf(it) }
                 Text(
-                    if (f.mode == Mode.MANGA) "Slices long strips, finds each bubble, retypesets the page."
+                    if (f.mode == Mode.MANGA) "Cleans bubbles cleanly and typesets with Hey Comic font."
                     else "Extracts text page by page and rebuilds a clean PDF.",
                     fontSize = 12.sp, color = pal.mu, modifier = Modifier.padding(top = 8.dp)
                 )
@@ -153,6 +153,16 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                 Lbl("Language")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Lang.values().forEach { l -> FChip(l.label, f.lang == l) { f.lang = l } }
+                }
+
+                if (f.mode == Mode.MANGA) {
+                    Lbl("Dialogue style")
+                    Seg(listOf("DESI" to "Raw / Desi", "CLEAN" to "Clean"), f.tone.name) { f.tone = Tone.valueOf(it) }
+                    Text(
+                        if (f.tone == Tone.DESI) "Punchy, raw fan-scanlation tone (Solo Leveling style)."
+                        else "Smooth, standard conversational dialogue.",
+                        fontSize = 12.sp, color = pal.mu, modifier = Modifier.padding(top = 8.dp)
+                    )
                 }
 
                 Lbl("Page range")
@@ -205,13 +215,14 @@ fun TranslateScreen(f: TForm, onOpen: (String) -> Unit) {
                 OutlineBtn("New translation", { JobBus.state.value = JobState.Idle })
             }
         }
+        Spacer(Modifier.height(96.dp))
     }
 }
 
 private fun cancelJobData(p: JobParams) {
     java.io.File(
         Repo.doc(p.docId)?.src?.let { java.io.File(it).parentFile?.parentFile } ?: return,
-        "jobs/${p.docId}_${p.mode.name}_${p.lang.code}"
+        "jobs/${p.dirName()}"
     ).deleteRecursively()
 }
 
@@ -227,7 +238,7 @@ private fun Queue(
     Column(Modifier.fillMaxWidth().clip(shape).background(pal.sf).border(1.dp, pal.bd, shape).padding(16.dp)) {
         Text(p.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
-            "${if (p.mode == Mode.MANGA) "Manga mode" else "Book mode"} \u00B7 ${p.lang.label} \u00B7 pages ${p.from}\u2013${p.to}",
+            "${if (p.mode == Mode.MANGA) "Manga (${p.tone.label})" else "Book mode"} \u00B7 ${p.lang.label} \u00B7 pages ${p.from}\u2013${p.to}",
             fontSize = 12.sp, color = pal.mu
         )
         Box(

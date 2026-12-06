@@ -229,7 +229,7 @@ private fun PageBar(cur: Int, count: Int, onJump: (Int) -> Unit) {
     val pal = LocalPal.current
     Column(Modifier.fillMaxWidth().background(pal.bg)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(pal.bd))
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 86.dp)) {
             if (count > 1) {
                 var v by remember(cur) { mutableFloatStateOf(cur.toFloat()) }
                 Slider(

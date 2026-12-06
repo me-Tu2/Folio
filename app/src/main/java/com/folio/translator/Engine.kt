@@ -31,8 +31,10 @@ import java.util.Locale
 
 data class JobParams(
     val docId: String, val title: String, val mode: Mode, val lang: Lang,
-    val from: Int, val to: Int
-)
+    val from: Int, val to: Int, val tone: Tone = Tone.DESI
+) {
+    fun dirName(): String = "${docId}_${mode.name}_${lang.code}_${tone.name}"
+}
 
 sealed interface JobState {
     data object Idle : JobState
@@ -45,7 +47,10 @@ object JobBus {
     val state = MutableStateFlow<JobState>(JobState.Idle)
 }
 
-private class Bubble(val ymin: Float, val xmin: Float, val ymax: Float, val xmax: Float, val text: String)
+private class Bubble(
+    val ymin: Float, val xmin: Float, val ymax: Float, val xmax: Float,
+    val text: String, val isDark: Boolean, val isRect: Boolean
+)
 private class Slice(val file: File, val w: Int, val h: Int)
 
 private fun Bitmap.toJpeg(q: Int): ByteArray {
@@ -54,10 +59,6 @@ private fun Bitmap.toJpeg(q: Int): ByteArray {
     return o.toByteArray()
 }
 
-/**
- * Page-by-page engine. Every finished page leaves a checkpoint file in the job dir,
- * so a pause / crash / network failure resumes exactly where it stopped.
- */
 class Engine(
     private val ctx: Context,
     private val p: JobParams,
@@ -65,9 +66,15 @@ class Engine(
     private val onUpdate: (done: Int, total: Int, status: String) -> Unit
 ) {
     private val doc = Repo.doc(p.docId)!!
-    private val dir = File(ctx.filesDir, "jobs/${p.docId}_${p.mode.name}_${p.lang.code}").apply { mkdirs() }
+    private val dir = File(ctx.filesDir, "jobs/${p.dirName()}").apply { mkdirs() }
     private val total = p.to - p.from + 1
     private var done = 0
+
+    private val comicTypeface: Typeface = try {
+        Typeface.createFromAsset(ctx.assets, "fonts/hey_comic.ttf")
+    } catch (e: Exception) {
+        Typeface.create("sans-serif-condensed", Typeface.BOLD)
+    }
 
     private fun pn(pg: Int, suffix: String) = File(dir, String.format(Locale.US, "p%04d%s", pg, suffix))
     private fun marker(pg: Int) = if (p.mode == Mode.MANGA) pn(pg, ".ok") else pn(pg, ".txt")
@@ -82,7 +89,7 @@ class Engine(
                 if (!marker(pg).exists()) {
                     onUpdate(
                         done, total,
-                        if (p.mode == Mode.MANGA) "Page $pg \u00B7 detecting bubbles and typesetting" else "Page $pg \u00B7 translating text"
+                        if (p.mode == Mode.MANGA) "Page $pg \u00B7 detecting bubbles & typesetting" else "Page $pg \u00B7 translating text"
                     )
                     retry(pg) { if (p.mode == Mode.MANGA) mangaPage(renderer, pg) else bookPage(renderer, box!!, pg) }
                 }
@@ -115,7 +122,6 @@ class Engine(
         }
     }
 
-    // ---------- rendering ----------
     private fun render(r: PdfRenderer, pg: Int, targetW: Int): Bitmap {
         val page = r.openPage(pg - 1)
         try {
@@ -150,7 +156,6 @@ class Engine(
         val out = if (raw.length >= 40) {
             gem.generate(bookPrompt(raw), null, false)
         } else {
-            // scanned / image-only page: let Gemini read the picture
             val bmp = render(r, pg, 1400)
             val jpg = bmp.toJpeg(88)
             bmp.recycle()
@@ -173,11 +178,11 @@ class Engine(
 
     // ---------- MANGA mode ----------
     private suspend fun mangaPage(r: PdfRenderer, pg: Int) {
-        val full = render(r, pg, 1100)
+        val full = render(r, pg, 1200)
         try {
             val w = full.width
             val h = full.height
-            val sliceH = if (h > w * 2) (w * 1.5f).toInt() else h
+            val sliceH = if (h > w * 2) (w * 1.45f).toInt() else h
             val heights = ArrayList<Int>()
             var y = 0
             var idx = 0
@@ -188,10 +193,10 @@ class Engine(
                 val slice = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888)
                 try {
                     Canvas(slice).drawBitmap(full, 0f, -y.toFloat(), null)
-                    val bubbles = parseBubbles(gem.generate(mangaPrompt(), slice.toJpeg(85), true))
+                    val bubbles = parseBubbles(gem.generate(mangaPrompt(), slice.toJpeg(90), true))
                     paintBubbles(slice, bubbles)
                     FileOutputStream(pn(pg, String.format(Locale.US, "_s%02d.jpg", idx))).use {
-                        slice.compress(Bitmap.CompressFormat.JPEG, 90, it)
+                        slice.compress(Bitmap.CompressFormat.JPEG, 92, it)
                     }
                 } finally {
                     slice.recycle()
@@ -207,14 +212,21 @@ class Engine(
     }
 
     private fun mangaPrompt(): String = buildString {
-        append("You are a professional manga/manhwa scanlation translator and typesetter.\n")
-        append("Find EVERY piece of English dialogue in this comic image: speech bubbles, thought bubbles, narration and caption boxes. ")
-        append("Ignore watermarks and pure sound-effect artwork.\n")
-        append("For each one return an object with:\n")
-        append("- \"box\": [ymin, xmin, ymax, xmax], a tight box around the TEXT inside the bubble, normalised to 0-1000.\n")
-        append("- \"translation\": natural, conversational ${p.lang.instruction} Short and punchy so it fits the bubble. ")
-        append("Keep iconic terms such as System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow in English where natural.\n")
-        append("Return ONLY a JSON array. If there is no text, return [].")
+        append("You are an elite manga, manhwa, and comic scanlation translator & typesetter.\n")
+        append("Detect EVERY single English speech bubble, thought bubble, caption/narration box, and status window on this page. ")
+        append("Do NOT miss small bubbles. Ignore giant background sound-effect art and watermarks.\n")
+        append("For each text block, return a JSON object with:\n")
+        append("- \"box\": [ymin, xmin, ymax, xmax] normalized 0-1000, tightly enclosing ALL lines of the English text inside the bubble without crossing the outer bubble outline or covering character faces.\n")
+        append("- \"dark\": boolean (true if the bubble/box background is black or dark with light text; false if white/light with dark text).\n")
+        append("- \"shape\": \"oval\" for rounded speech/thought bubbles, or \"rect\" for square narration/caption/RPG system boxes.\n")
+        if (p.tone == Tone.DESI) {
+            append("- \"translation\": Raw, punchy, expressive desi fan-scanlation style in ${p.lang.instruction} ")
+            append("Match the emotional heat of action comics (dramatic, street-smart, natural slang/energy like Solo Leveling & Berserk scanlations, never stiff or textbook). ")
+        } else {
+            append("- \"translation\": Clean, natural, punchy conversational dialogue in ${p.lang.instruction} ")
+        }
+        append("Keep it concise so it fits cleanly inside the bubble. Keep iconic names/terms like System, Monarch, Hunter, Mana, Gate, Dungeon, Rank, Shadow, Black Swordsman, Invincible in English where natural.\n")
+        append("Return ONLY a valid JSON array. If there is no dialogue, return [].")
     }
 
     private fun parseBubbles(s: String): List<Bubble> {
@@ -231,13 +243,43 @@ class Engine(
                 out.add(
                     Bubble(
                         b.getDouble(0).toFloat(), b.getDouble(1).toFloat(),
-                        b.getDouble(2).toFloat(), b.getDouble(3).toFloat(), tr.trim()
+                        b.getDouble(2).toFloat(), b.getDouble(3).toFloat(),
+                        tr.trim(),
+                        o.optBoolean("dark", false),
+                        o.optString("shape", "oval").equals("rect", ignoreCase = true)
                     )
                 )
             }
             return out
         } catch (e: Exception) {
             throw GeminiException("Unreadable model output", true)
+        }
+    }
+
+    private fun lumOf(c: Int): Double = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
+
+    private fun cleanBubbleColor(b: Bitmap, r: RectF, isDark: Boolean): Int {
+        val samples = ArrayList<Int>()
+        fun px(x: Float, y: Float) {
+            samples.add(b.getPixel(x.toInt().coerceIn(0, b.width - 1), y.toInt().coerceIn(0, b.height - 1)))
+        }
+        val m = 2f
+        val stepX = ((r.width() / 12f).coerceAtLeast(3f))
+        val stepY = ((r.height() / 12f).coerceAtLeast(3f))
+        var x = r.left - m
+        while (x <= r.right + m) { px(x, r.top - m); px(x, r.bottom + m); x += stepX }
+        var y = r.top - m
+        while (y <= r.bottom + m) { px(r.left - m, y); px(r.right + m, y); y += stepY }
+        if (samples.isEmpty()) return if (isDark) Color.rgb(14, 14, 16) else Color.WHITE
+
+        samples.sortBy { lumOf(it) }
+        return if (!isDark) {
+            val brightCount = samples.count { lumOf(it) > 195 }
+            if (brightCount >= samples.size * 0.25f) Color.WHITE
+            else samples[(samples.size * 0.80f).toInt().coerceIn(0, samples.lastIndex)]
+        } else {
+            val darkSample = samples[(samples.size * 0.20f).toInt().coerceIn(0, samples.lastIndex)]
+            if (lumOf(darkSample) < 55) Color.rgb(12, 12, 14) else darkSample
         }
     }
 
@@ -250,63 +292,57 @@ class Engine(
             val t = b.ymin / 1000f * bh
             val r = b.xmax / 1000f * bw
             val bt = b.ymax / 1000f * bh
-            if (r - l < 8f || bt - t < 8f) continue
-            val px = (r - l) * 0.06f + 4f
-            val py = (bt - t) * 0.08f + 4f
+            if (r - l < 10f || bt - t < 10f) continue
+            val px = (r - l) * 0.08f + 5f
+            val py = (bt - t) * 0.10f + 5f
             val rect = RectF(
                 (l - px).coerceAtLeast(0f), (t - py).coerceAtLeast(0f),
                 (r + px).coerceAtMost(bw), (bt + py).coerceAtMost(bh)
             )
-            val bg = sampleBg(bmp, rect)
-            val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-            fill.color = bg
-            c.drawRoundRect(rect, 10f, 10f, fill)
-            val lum = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
-            val text = if (p.lang.latin) b.text.uppercase() else b.text
-            drawFit(c, text, rect, if (lum > 140) Color.BLACK else Color.WHITE)
-        }
-    }
+            val bg = cleanBubbleColor(bmp, rect, b.isDark)
+            val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg; style = Paint.Style.FILL }
+            val radius = if (b.isRect) 8f else minOf(rect.width(), rect.height()) * 0.42f
+            c.drawRoundRect(rect, radius, radius, fill)
 
-    private fun sampleBg(b: Bitmap, r: RectF): Int {
-        var rs = 0L
-        var gs = 0L
-        var bs = 0L
-        var n = 0
-        fun px(x: Float, y: Float) {
-            val p = b.getPixel(x.toInt().coerceIn(0, b.width - 1), y.toInt().coerceIn(0, b.height - 1))
-            rs += Color.red(p); gs += Color.green(p); bs += Color.blue(p); n++
+            val textColor = if (lumOf(bg) > 140) Color.rgb(14, 14, 18) else Color.WHITE
+            val text = if (p.lang.latin) b.text.uppercase() else b.text
+            drawFit(c, text, rect, textColor, b.isRect)
         }
-        val m = 3f
-        var x = r.left - m
-        while (x <= r.right + m) { px(x, r.top - m); px(x, r.bottom + m); x += 4f }
-        var y = r.top - m
-        while (y <= r.bottom + m) { px(r.left - m, y); px(r.right + m, y); y += 4f }
-        return if (n == 0) Color.WHITE else Color.rgb((rs / n).toInt(), (gs / n).toInt(), (bs / n).toInt())
     }
 
     private fun layoutOf(t: String, tp: TextPaint, w: Int): StaticLayout =
         StaticLayout.Builder.obtain(t, 0, t.length, tp, w)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setLineSpacing(0f, 0.95f)
+            .setLineSpacing(0f, 1.02f)
+            .setIncludePad(false)
             .build()
 
-    private fun drawFit(c: Canvas, text: String, r: RectF, color: Int) {
-        val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
-        tp.color = color
-        tp.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        val w = (r.width() - 6f).toInt().coerceAtLeast(10)
+    private fun drawFit(c: Canvas, text: String, r: RectF, color: Int, isRect: Boolean) {
+        val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            typeface = if (p.lang.latin) comicTypeface else Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val padFrac = if (isRect) 0.90f else 0.84f
+        val availW = (r.width() * padFrac).toInt().coerceAtLeast(16)
+        val availH = (r.height() * padFrac).coerceAtLeast(16f)
+        val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+
         var lo = 8f
-        var hi = minOf(r.height(), 64f).coerceAtLeast(9f)
+        var hi = minOf(availH * 0.55f, 44f).coerceAtLeast(10f)
         var best = lo
-        repeat(8) {
+        repeat(10) {
             val mid = (lo + hi) / 2f
             tp.textSize = mid
-            if (layoutOf(text, tp, w).height <= r.height() - 4f) { best = mid; lo = mid } else hi = mid
+            val maxWord = words.maxOfOrNull { tp.measureText(it) } ?: 0f
+            val fits = maxWord <= availW && layoutOf(text, tp, availW).height <= availH
+            if (fits) { best = mid; lo = mid } else hi = mid
         }
         tp.textSize = best
-        val lay = layoutOf(text, tp, w)
+        val lay = layoutOf(text, tp, availW)
         c.save()
-        c.translate(r.left + 3f, r.top + (r.height() - lay.height) / 2f)
+        val dx = r.left + (r.width() - availW) / 2f
+        val dy = r.top + ((r.height() - lay.height) / 2f).coerceAtLeast(0f)
+        c.translate(dx, dy)
         lay.draw(c)
         c.restore()
     }
@@ -381,7 +417,6 @@ class Engine(
     }
 }
 
-/** Tiny PDF writer: embeds JPEG slices as-is (DCTDecode), so output stays small even for 300 pages. */
 private class JpegPdfWriter(file: File) {
     private val os = BufferedOutputStream(FileOutputStream(file), 1 shl 16)
     private var pos = 0L

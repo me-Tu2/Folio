@@ -2,7 +2,9 @@ package com.folio.translator
 
 import android.app.Activity
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -10,15 +12,23 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.MenuBook
@@ -35,18 +45,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 
-/** Translate-tab form state; lives in the shell so it survives tab switches. */
 class TForm {
     var docId by mutableStateOf<String?>(null)
     var mode by mutableStateOf(Mode.BOOK)
     var lang by mutableStateOf(Lang.ROMAN_URDU)
+    var tone by mutableStateOf(Tone.DESI)
     var all by mutableStateOf(true)
     var from by mutableStateOf("1")
     var to by mutableStateOf("20")
@@ -74,49 +89,119 @@ private fun Shell(setTheme: (String) -> Unit) {
     var readerId by rememberSaveable { mutableStateOf<String?>(null) }
     val form = remember { TForm() }
 
-    Column(Modifier.fillMaxSize().background(pal.bg)) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            AnimatedContent(
-                targetState = tab,
-                transitionSpec = {
-                    (fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) +
-                        slideInVertically(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow)) { it / 24 }) togetherWith
-                        fadeOut(spring(stiffness = Spring.StiffnessMedium))
-                },
-                label = "tab"
-            ) { t ->
-                when (t) {
-                    0 -> LibraryScreen(
-                        onOpen = { readerId = it; tab = 2 },
-                        onTheme = { setTheme(if (pal.dark) "light" else "dark") }
-                    )
-                    1 -> TranslateScreen(form) { readerId = it; tab = 2 }
-                    else -> ReaderScreen(readerId)
-                }
+    Box(Modifier.fillMaxSize().background(pal.bg)) {
+        AnimatedContent(
+            targetState = tab,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                (fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) +
+                    slideInVertically(spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)) { it / 28 }) togetherWith
+                    fadeOut(spring(stiffness = Spring.StiffnessMedium))
+            },
+            label = "tab"
+        ) { t ->
+            when (t) {
+                0 -> LibraryScreen(
+                    onOpen = { readerId = it; tab = 2 },
+                    onTheme = { setTheme(if (pal.dark) "light" else "dark") }
+                )
+                1 -> TranslateScreen(form) { readerId = it; tab = 2 }
+                else -> ReaderScreen(readerId)
             }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(pal.bd))
-        Row(Modifier.fillMaxWidth().height(64.dp).background(pal.bg)) {
-            val items = listOf(
-                "Library" to Icons.Outlined.LibraryBooks,
-                "Translate" to Icons.Outlined.Translate,
-                "Reader" to Icons.Outlined.MenuBook
+
+        FloatingGlassNavBar(
+            tab = tab,
+            onSelect = { tab = it },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
+    }
+}
+
+@Composable
+private fun FloatingGlassNavBar(tab: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    val pal = LocalPal.current
+    val glassFill = if (pal.dark) Color(0xD91A1A19) else Color(0xEBFFFFFF)
+    val glassBorder = Brush.verticalGradient(
+        if (pal.dark) listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.04f))
+        else listOf(Color.White.copy(alpha = 0.92f), pal.bd)
+    )
+    val pillFill = if (pal.dark) pal.ac.copy(alpha = 0.16f) else pal.ac2
+    val pillBorder = pal.ac.copy(alpha = if (pal.dark) 0.28f else 0.22f)
+    val items = listOf(
+        "Library" to Icons.Outlined.LibraryBooks,
+        "Translate" to Icons.Outlined.Translate,
+        "Reader" to Icons.Outlined.MenuBook
+    )
+
+    Box(
+        modifier
+            .padding(horizontal = 24.dp, vertical = 14.dp)
+            .fillMaxWidth()
+            .height(62.dp)
+            .shadow(
+                elevation = if (pal.dark) 18.dp else 12.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.35f),
+                spotColor = Color.Black.copy(alpha = 0.45f)
             )
-            items.forEachIndexed { i, (label, icon) ->
-                val sel = i == tab
-                val sc by animateFloatAsState(if (sel) 1.12f else 1f, spring(dampingRatio = 0.5f, stiffness = 300f), label = "nav")
-                Column(
-                    Modifier.weight(1f).fillMaxSize().clickable(
-                        interactionSource = remember { MutableInteractionSource() }, indication = null
-                    ) { tab = i },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center
-                ) {
-                    Icon(
-                        icon, label, tint = if (sel) pal.ac else pal.mu,
-                        modifier = Modifier.size(22.dp).graphicsLayer { scaleX = sc; scaleY = sc }
+            .clip(CircleShape)
+            .background(glassFill)
+            .border(1.dp, glassBorder, CircleShape)
+            .padding(5.dp)
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val tabW = maxWidth / items.size
+            val offsetX by animateDpAsState(
+                targetValue = tabW * tab,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+                label = "pill"
+            )
+            Box(
+                Modifier
+                    .offset(x = offsetX)
+                    .width(tabW)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(pillFill)
+                    .border(0.8.dp, pillBorder, CircleShape)
+            )
+            Row(Modifier.fillMaxSize()) {
+                items.forEachIndexed { i, (label, icon) ->
+                    val sel = i == tab
+                    val sc by animateFloatAsState(
+                        if (sel) 1.08f else 1f,
+                        spring(dampingRatio = 0.55f, stiffness = 340f),
+                        label = "navSc"
                     )
-                    Text(label, fontSize = 11.sp, color = if (sel) pal.ac else pal.mu)
+                    val tint by animateColorAsState(
+                        if (sel) pal.ac else pal.mu,
+                        spring(stiffness = Spring.StiffnessMedium),
+                        label = "navCol"
+                    )
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onSelect(i) },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            icon, label, tint = tint,
+                            modifier = Modifier.size(21.dp).graphicsLayer { scaleX = sc; scaleY = sc }
+                        )
+                        Text(
+                            label,
+                            fontSize = 11.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = tint
+                        )
+                    }
                 }
             }
         }
