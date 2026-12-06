@@ -1,14 +1,25 @@
 package com.folio.translator
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -19,18 +30,36 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.BrightnessHigh
+import androidx.compose.material.icons.outlined.BrightnessLow
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.FormatAlignCenter
+import androidx.compose.material.icons.outlined.FormatAlignJustify
+import androidx.compose.material.icons.outlined.FormatAlignLeft
 import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,10 +77,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,6 +98,15 @@ import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
 import kotlin.math.roundToInt
+
+private data class ReaderColors(val id: String, val label: String, val bg: Color, val fg: Color, val sub: Color)
+
+private val READER_THEMES = listOf(
+    ReaderColors("white", "White", Color(0xFFFFFFFF), Color(0xFF1D1C19), Color(0xFF7A776F)),
+    ReaderColors("sepia", "Sepia", Color(0xFFF3EBD8), Color(0xFF3A2E22), Color(0xFF7D6B58)),
+    ReaderColors("dark", "Dark", Color(0xFF18181A), Color(0xFFE3E1DA), Color(0xFF8C8981)),
+    ReaderColors("oled", "Black", Color(0xFF000000), Color(0xFFCBC9C2), Color(0xFF73716A))
+)
 
 class PdfReader(file: File, private val widthPx: Int) : Closeable {
     private val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -116,146 +159,692 @@ class PdfReader(file: File, private val widthPx: Int) : Closeable {
 }
 
 @Composable
-fun ReaderScreen(docId: String?) {
+fun ReaderScreen(docId: String?, onHudChange: (Boolean) -> Unit = {}) {
     val pal = LocalPal.current
+    val view = LocalView.current
     val docs by Repo.docs.collectAsState()
     val doc = docs.firstOrNull { it.id == docId }
+
     if (doc == null) {
+        LaunchedEffect(Unit) { onHudChange(true) }
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("Open a document from your Library.", color = pal.mu, fontSize = 14.sp)
         }
         return
     }
+
     val hasOut = doc.outPath?.let { File(it).exists() } == true
     var showTr by remember(doc.id, hasOut) { mutableStateOf(hasOut) }
     var paged by remember(doc.id) { mutableStateOf(doc.suggested == Mode.BOOK) }
+    var textMode by remember(doc.id) { mutableStateOf(doc.suggested == Mode.BOOK) }
+    var hudVisible by remember(doc.id) { mutableStateOf(true) }
+    var showAa by remember { mutableStateOf(false) }
+    var showBookmarks by remember { mutableStateOf(false) }
+    var jumpRequest by remember { mutableStateOf<Int?>(null) }
+
+    // Live reader visual preferences
+    var rThemeId by remember { mutableStateOf(Repo.readerTheme) }
+    var fontSize by remember { mutableFloatStateOf(Repo.readerFontSize) }
+    var fontFam by remember { mutableStateOf(Repo.readerFontFamily) }
+    var marginDp by remember { mutableIntStateOf(Repo.readerMargin) }
+    var lineHeight by remember { mutableFloatStateOf(Repo.readerLineHeight) }
+    var alignMode by remember { mutableStateOf(Repo.readerAlign) }
+    var brightness by remember { mutableFloatStateOf(Repo.readerBrightness) }
+
+    val rTheme = READER_THEMES.firstOrNull { it.id == rThemeId } ?: READER_THEMES[2]
+
+    // Apply custom reader brightness safely and restore system brightness on exit
+    LaunchedEffect(brightness) {
+        val w = (view.context as? Activity)?.window ?: return@LaunchedEffect
+        val lp = w.attributes
+        lp.screenBrightness = if (brightness < 0f) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE else brightness.coerceIn(0.05f, 1f)
+        w.attributes = lp
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            onHudChange(true)
+            val w = (view.context as? Activity)?.window ?: return@onDispose
+            val lp = w.attributes
+            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            w.attributes = lp
+        }
+    }
+    LaunchedEffect(hudVisible) { onHudChange(hudVisible) }
+
     val file = if (showTr && hasOut) File(doc.outPath!!) else File(doc.src)
     val widthPx = LocalContext.current.resources.displayMetrics.widthPixels
     val p0 = remember(file.path) { doc.progress }
     var cur by remember(file.path) { mutableIntStateOf(-1) }
 
-    val reader by produceState<PdfReader?>(null, file.path) {
+    // Load live text pages when Book mode is active
+    val textPages by produceState<List<String>?>(null, doc.id, showTr, doc.bookTextPath, doc.outPath, textMode) {
+        value = if (textMode) {
+            withContext(Dispatchers.IO) { Repo.loadBookPages(doc, showTr && hasOut) }
+        } else null
+    }
+    val useTextReader = textMode && !textPages.isNullOrEmpty()
+
+    val reader by produceState<PdfReader?>(null, file.path, useTextReader) {
+        if (useTextReader) {
+            value = null
+            return@produceState
+        }
         val r = withContext(Dispatchers.IO) { try { PdfReader(file, widthPx) } catch (e: Exception) { null } }
         value = r
         awaitDispose { r?.close() }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(doc.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    "${if (showTr && hasOut) doc.lang?.substringBefore(" (") else "Original"} \u00B7 ${if (paged) "Page by page" else "Continuous scroll"}",
-                    fontSize = 12.sp, color = pal.mu
+    val totalCount = if (useTextReader) textPages!!.size else (reader?.count ?: doc.pages)
+    val activePage = if (cur >= 0) cur.coerceIn(0, (totalCount - 1).coerceAtLeast(0))
+                     else ((p0 * totalCount).roundToInt() - 1).coerceIn(0, (totalCount - 1).coerceAtLeast(0))
+    val isBookmarked = activePage in doc.bookmarks
+
+    val pdfFilter = remember(rThemeId, doc.suggested) {
+        when {
+            doc.suggested == Mode.MANGA && rThemeId != "sepia" -> null
+            rThemeId == "sepia" -> ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        1f, 0f, 0f, 0f, 0f,
+                        0f, 0.94f, 0f, 0f, 0f,
+                        0f, 0f, 0.82f, 0f, 0f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+            (rThemeId == "dark" || rThemeId == "oled") && doc.suggested == Mode.BOOK -> ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        -1f, 0f, 0f, 0f, 238f,
+                        0f, -1f, 0f, 0f, 236f,
+                        0f, 0f, -1f, 0f, 230f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+            else -> null
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(if (useTextReader) rTheme.bg else pal.out)) {
+        // Main Reader Content
+        if (textMode && textPages == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = pal.ac, strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("Preparing book reader\u2026", fontSize = 12.sp, color = pal.mu)
+                }
+            }
+        } else if (useTextReader) {
+            key(doc.id, showTr, paged) {
+                TextReaderBody(
+                    pages = textPages!!,
+                    docId = doc.id,
+                    paged = paged,
+                    initial = activePage,
+                    jumpTo = jumpRequest,
+                    onJumped = { jumpRequest = null },
+                    theme = rTheme,
+                    fontSize = fontSize,
+                    fontFamily = when (fontFam) {
+                        "sans" -> FontFamily.SansSerif
+                        "mono" -> FontFamily.Monospace
+                        else -> FontFamily.Serif
+                    },
+                    marginDp = marginDp,
+                    lineHeightMult = lineHeight,
+                    align = when (alignMode) {
+                        "left" -> TextAlign.Start
+                        "center" -> TextAlign.Center
+                        else -> TextAlign.Justify
+                    },
+                    onToggleHud = { hudVisible = !hudVisible },
+                    onPage = { cur = it }
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            val on = showTr && hasOut
-            val shape = RoundedCornerShape(10.dp)
-            Box(
-                Modifier.alpha(if (hasOut) 1f else 0.4f).pressClick { if (hasOut) showTr = !showTr }
-                    .height(36.dp).clip(shape).background(if (on) pal.ac2 else Color.Transparent)
-                    .border(1.dp, if (on) pal.ac2 else pal.bd, shape).padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(if (on) "Translated" else "Original", fontSize = 13.sp, color = if (on) pal.ac else pal.mu)
-            }
-            Spacer(Modifier.width(8.dp))
-            IconBox(if (paged) Icons.Outlined.AutoStories else Icons.Outlined.ViewAgenda, "Reading mode") { paged = !paged }
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(pal.bd))
-        val r = reader
-        if (r == null) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = pal.ac, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
-            }
         } else {
-            key(r, paged) {
-                val start = if (cur >= 0) cur else ((p0 * r.count).roundToInt() - 1)
-                ReaderBody(r, doc.id, paged, start.coerceIn(0, (r.count - 1).coerceAtLeast(0))) { cur = it }
+            val r = reader
+            if (r == null) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = pal.ac, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                }
+            } else {
+                key(r, paged) {
+                    PdfReaderBody(
+                        reader = r,
+                        docId = doc.id,
+                        paged = paged,
+                        initial = activePage,
+                        jumpTo = jumpRequest,
+                        onJumped = { jumpRequest = null },
+                        colorFilter = pdfFilter,
+                        onToggleHud = { hudVisible = !hudVisible },
+                        onPage = { cur = it }
+                    )
+                }
+            }
+        }
+
+        // Top Floating Glass Header HUD
+        AnimatedVisibility(
+            visible = hudVisible,
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            val barBg = if (pal.dark) Color(0xDE161615) else Color(0xF0F7F6F2)
+            Column(Modifier.fillMaxWidth().background(barBg)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(doc.title, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${if (showTr && hasOut) doc.lang?.substringBefore(" (") else "Original"} \u00B7 Page ${activePage + 1}/$totalCount",
+                            fontSize = 11.5.sp, color = pal.mu
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    if (hasOut) {
+                        val on = showTr
+                        Box(
+                            Modifier
+                                .pressClick { showTr = !showTr }
+                                .height(32.dp)
+                                .clip(CircleShape)
+                                .background(if (on) pal.ac2 else Color.Transparent)
+                                .border(1.dp, if (on) pal.ac.copy(alpha = 0.4f) else pal.bd, CircleShape)
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(if (on) "TR" else "EN", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = if (on) pal.ac else pal.mu)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    IconBox(
+                        if (isBookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                        "Bookmark page",
+                        active = isBookmarked
+                    ) { Repo.toggleBookmark(doc.id, activePage) }
+                    Spacer(Modifier.width(6.dp))
+                    IconBox(Icons.Outlined.Bookmarks, "Bookmarks list", active = doc.bookmarks.isNotEmpty()) {
+                        showBookmarks = true
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        Modifier
+                            .pressClick { showAa = true }
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(pal.ac2)
+                            .border(1.dp, pal.ac.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Aa", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = pal.ac)
+                    }
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(pal.bd))
+            }
+        }
+
+        // Bottom Floating Page Scrubber HUD
+        AnimatedVisibility(
+            visible = hudVisible && totalCount > 1,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            val barBg = if (pal.dark) Color(0xD9191918) else Color(0xECFDFCF9)
+            val shape = RoundedCornerShape(20.dp)
+            Column(
+                Modifier
+                    .padding(start = 18.dp, end = 18.dp, bottom = 76.dp)
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(barBg)
+                    .border(1.dp, pal.bd, shape)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                var v by remember(activePage) { mutableFloatStateOf(activePage.toFloat()) }
+                Slider(
+                    value = v,
+                    onValueChange = { v = it },
+                    onValueChangeFinished = { jumpRequest = v.roundToInt() },
+                    valueRange = 0f..(totalCount - 1).toFloat().coerceAtLeast(1f),
+                    colors = SliderDefaults.colors(
+                        thumbColor = pal.ac, activeTrackColor = pal.ac, inactiveTrackColor = pal.bd
+                    ),
+                    modifier = Modifier.height(28.dp)
+                )
+                Row(Modifier.fillMaxWidth()) {
+                    Text("Page ${activePage + 1} of $totalCount", fontSize = 11.5.sp, color = pal.mu, modifier = Modifier.weight(1f))
+                    Text("${((activePage + 1) * 100f / totalCount.coerceAtLeast(1)).roundToInt()}%", fontSize = 11.5.sp, color = pal.mu)
+                }
+            }
+        }
+    }
+
+    // Aa Live Settings Bottom Sheet
+    if (showAa) {
+        ModalBottomSheet(
+            onDismissRequest = { showAa = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.sf,
+            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 22.dp, end = 22.dp, bottom = 32.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Reading Display", fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f))
+                    TextButton({
+                        rThemeId = "dark"; Repo.readerTheme = "dark"
+                        fontSize = 18f; Repo.readerFontSize = 18f
+                        fontFam = "serif"; Repo.readerFontFamily = "serif"
+                        marginDp = 22; Repo.readerMargin = 22
+                        lineHeight = 1.55f; Repo.readerLineHeight = 1.55f
+                        alignMode = "justify"; Repo.readerAlign = "justify"
+                        brightness = -1f; Repo.readerBrightness = -1f
+                    }) { Text("Reset", color = pal.ac, fontSize = 13.sp) }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // 4 Theme Swatches (White / Sepia / Dark / Black)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    READER_THEMES.forEach { t ->
+                        val sel = t.id == rThemeId
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .pressClick { rThemeId = t.id; Repo.readerTheme = t.id }
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(t.bg)
+                                .border(if (sel) 2.dp else 1.dp, if (sel) pal.ac else pal.bd, RoundedCornerShape(14.dp))
+                                .padding(vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Aa", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = t.fg)
+                            Text(t.label, fontSize = 10.5.sp, color = t.sub)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(18.dp))
+
+                // Brightness Slider
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.BrightnessLow, null, tint = pal.mu, modifier = Modifier.size(18.dp))
+                    Slider(
+                        value = if (brightness < 0f) 0.5f else brightness,
+                        onValueChange = { brightness = it; Repo.readerBrightness = it },
+                        valueRange = 0.05f..1f,
+                        colors = SliderDefaults.colors(thumbColor = pal.ac, activeTrackColor = pal.ac, inactiveTrackColor = pal.bd),
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                    )
+                    Icon(Icons.Outlined.BrightnessHigh, null, tint = pal.mu, modifier = Modifier.size(20.dp))
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // Reading Mode (Paged vs Continuous) & View Type (Live Text vs PDF for Books)
+                Seg(listOf("scroll" to "Continuous Scroll", "paged" to "Page by Page"), if (paged) "paged" else "scroll") {
+                    paged = it == "paged"
+                }
+
+                if (doc.suggested == Mode.BOOK || doc.bookTextPath != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Seg(listOf("text" to "Live Novel Text", "pdf" to "Original PDF"), if (textMode) "text" else "pdf") {
+                        textMode = it == "text"
+                    }
+                }
+
+                if (useTextReader) {
+                    Spacer(Modifier.height(18.dp))
+                    // Font Size (- / +)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Font Size", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("${fontSize.roundToInt()} pt", fontSize = 12.sp, color = pal.mu)
+                        }
+                        SplitStepper(
+                            onMinus = { fontSize = (fontSize - 1.5f).coerceAtLeast(13f); Repo.readerFontSize = fontSize },
+                            onPlus = { fontSize = (fontSize + 1.5f).coerceAtMost(30f); Repo.readerFontSize = fontSize },
+                            minusLabel = "A\u2212",
+                            plusLabel = "A+"
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    // Font Family
+                    Seg(listOf("serif" to "Serif", "sans" to "Sans", "mono" to "Mono"), fontFam) {
+                        fontFam = it; Repo.readerFontFamily = it
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                    // Alignment
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Alignment", fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            IconBox(Icons.Outlined.FormatAlignLeft, "Left", alignMode == "left") { alignMode = "left"; Repo.readerAlign = "left" }
+                            IconBox(Icons.Outlined.FormatAlignJustify, "Justify", alignMode == "justify") { alignMode = "justify"; Repo.readerAlign = "justify" }
+                            IconBox(Icons.Outlined.FormatAlignCenter, "Center", alignMode == "center") { alignMode = "center"; Repo.readerAlign = "center" }
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    // Margins
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Page Margins", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("${marginDp} dp", fontSize = 12.sp, color = pal.mu)
+                        }
+                        SplitStepper(
+                            onMinus = { marginDp = (marginDp - 4).coerceAtLeast(10); Repo.readerMargin = marginDp },
+                            onPlus = { marginDp = (marginDp + 4).coerceAtMost(44); Repo.readerMargin = marginDp }
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    // Line Spacing
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Line Spacing", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("${(lineHeight * 100).roundToInt()}%", fontSize = 12.sp, color = pal.mu)
+                        }
+                        SplitStepper(
+                            onMinus = { lineHeight = (lineHeight - 0.1f).coerceAtLeast(1.2f); Repo.readerLineHeight = lineHeight },
+                            onPlus = { lineHeight = (lineHeight + 0.1f).coerceAtMost(2.1f); Repo.readerLineHeight = lineHeight }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Bookmarks Bottom Sheet
+    if (showBookmarks) {
+        ModalBottomSheet(
+            onDismissRequest = { showBookmarks = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.sf,
+            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, bottom = 32.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Bookmarks", fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f))
+                    TextButton({ Repo.toggleBookmark(doc.id, activePage) }) {
+                        Text(if (isBookmarked) "Remove current" else "+ Save Page ${activePage + 1}", color = pal.ac, fontSize = 13.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                if (doc.bookmarks.isEmpty()) {
+                    Text(
+                        "No bookmarks saved for this document yet.",
+                        color = pal.mu, fontSize = 13.5.sp, modifier = Modifier.padding(vertical = 24.dp)
+                    )
+                } else {
+                    LazyColumn(Modifier.fillMaxWidth().height(minOf(280, doc.bookmarks.size * 58 + 12).dp)) {
+                        items(doc.bookmarks, key = { it }) { pgIdx ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        jumpRequest = pgIdx
+                                        showBookmarks = false
+                                    }
+                                    .padding(vertical = 12.dp, horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.Bookmark, null, tint = pal.ac, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Page ${pgIdx + 1}", fontWeight = FontWeight.Medium, fontSize = 14.5.sp)
+                                    Text(
+                                        "${((pgIdx + 1) * 100f / totalCount.coerceAtLeast(1)).roundToInt()}% of book",
+                                        fontSize = 11.5.sp, color = pal.mu
+                                    )
+                                }
+                                IconBox(Icons.Outlined.Delete, "Delete") { Repo.toggleBookmark(doc.id, pgIdx) }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ReaderBody(reader: PdfReader, docId: String, paged: Boolean, initial: Int, onPage: (Int) -> Unit) {
+private fun SplitStepper(
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    minusLabel: String = "\u2212",
+    plusLabel: String = "+"
+) {
+    val pal = LocalPal.current
+    val shape = CircleShape
+    Row(
+        Modifier
+            .clip(shape)
+            .background(pal.bg)
+            .border(1.dp, pal.bd, shape),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.pressClick(onClick = onMinus).padding(horizontal = 18.dp, vertical = 9.dp),
+            contentAlignment = Alignment.Center
+        ) { Text(minusLabel, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = pal.tx) }
+        Box(Modifier.width(1.dp).height(18.dp).background(pal.bd))
+        Box(
+            Modifier.pressClick(onClick = onPlus).padding(horizontal = 18.dp, vertical = 9.dp),
+            contentAlignment = Alignment.Center
+        ) { Text(plusLabel, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = pal.tx) }
+    }
+}
+
+@Composable
+private fun TextReaderBody(
+    pages: List<String>,
+    docId: String,
+    paged: Boolean,
+    initial: Int,
+    jumpTo: Int?,
+    onJumped: () -> Unit,
+    theme: ReaderColors,
+    fontSize: Float,
+    fontFamily: FontFamily,
+    marginDp: Int,
+    lineHeightMult: Float,
+    align: TextAlign,
+    onToggleHud: () -> Unit,
+    onPage: (Int) -> Unit
+) {
     var cur by remember { mutableIntStateOf(initial) }
     val report: (Int) -> Unit = { cur = it; onPage(it) }
     LaunchedEffect(cur) {
-        delay(700)
-        Repo.setProgress(docId, (cur + 1f) / reader.count)
+        delay(600)
+        Repo.setProgress(docId, (cur + 1f) / pages.size.coerceAtLeast(1))
     }
-    if (paged) PagerBody(reader, initial, report) else ScrollBody(reader, initial, report)
-}
 
-@Composable
-private fun ScrollBody(reader: PdfReader, initial: Int, report: (Int) -> Unit) {
-    val pal = LocalPal.current
-    val ls = rememberLazyListState(initialFirstVisibleItemIndex = initial)
-    val scope = rememberCoroutineScope()
-    var cur by remember { mutableIntStateOf(initial) }
-    LaunchedEffect(ls) {
-        snapshotFlow { ls.firstVisibleItemIndex }.collect { cur = it; report(it) }
-    }
-    Column(Modifier.fillMaxSize()) {
-        LazyColumn(state = ls, modifier = Modifier.weight(1f).fillMaxWidth().background(pal.out)) {
-            items(reader.count) { i ->
-                PageView(reader, i, Modifier.fillMaxWidth().aspectRatio(reader.ratio(i)), ContentScale.FillWidth)
+    if (paged) {
+        val ps = rememberPagerState(initialPage = initial) { pages.size }
+        LaunchedEffect(ps) { snapshotFlow { ps.currentPage }.collect { report(it) } }
+        LaunchedEffect(jumpTo) {
+            if (jumpTo != null) {
+                ps.scrollToPage(jumpTo.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
+                onJumped()
             }
         }
-        PageBar(cur, reader.count) { scope.launch { ls.scrollToItem(it) } }
-    }
-}
-
-@Composable
-private fun PagerBody(reader: PdfReader, initial: Int, report: (Int) -> Unit) {
-    val pal = LocalPal.current
-    val ps = rememberPagerState(initialPage = initial) { reader.count }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(ps) {
-        snapshotFlow { ps.currentPage }.collect { report(it) }
-    }
-    Column(Modifier.fillMaxSize()) {
-        HorizontalPager(state = ps, modifier = Modifier.weight(1f).fillMaxWidth().background(pal.out)) { i ->
-            PageView(reader, i, Modifier.fillMaxSize(), ContentScale.Fit)
+        HorizontalPager(state = ps, modifier = Modifier.fillMaxSize().background(theme.bg)) { idx ->
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onToggleHud() }
+                    .padding(horizontal = marginDp.dp, vertical = 68.dp)
+            ) {
+                NovelPageContent(pages[idx], idx + 1, theme, fontSize, fontFamily, lineHeightMult, align)
+            }
         }
-        PageBar(ps.currentPage, reader.count) { scope.launch { ps.scrollToPage(it) } }
+    } else {
+        val ls = rememberLazyListState(initialFirstVisibleItemIndex = initial)
+        LaunchedEffect(ls) { snapshotFlow { ls.firstVisibleItemIndex }.collect { report(it) } }
+        LaunchedEffect(jumpTo) {
+            if (jumpTo != null) {
+                ls.scrollToItem(jumpTo.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
+                onJumped()
+            }
+        }
+        LazyColumn(
+            state = ls,
+            contentPadding = PaddingValues(top = 68.dp, bottom = 140.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .background(theme.bg)
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onToggleHud() }
+        ) {
+            items(pages.size) { idx ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = marginDp.dp, vertical = 14.dp)) {
+                    NovelPageContent(pages[idx], idx + 1, theme, fontSize, fontFamily, lineHeightMult, align)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun PageBar(cur: Int, count: Int, onJump: (Int) -> Unit) {
-    val pal = LocalPal.current
-    Column(Modifier.fillMaxWidth().background(pal.bg)) {
-        Box(Modifier.fillMaxWidth().height(1.dp).background(pal.bd))
-        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 86.dp)) {
-            if (count > 1) {
-                var v by remember(cur) { mutableFloatStateOf(cur.toFloat()) }
-                Slider(
-                    value = v, onValueChange = { v = it },
-                    onValueChangeFinished = { onJump(v.roundToInt()) },
-                    valueRange = 0f..(count - 1).toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = pal.ac, activeTrackColor = pal.ac, inactiveTrackColor = pal.bd
-                    )
+private fun NovelPageContent(
+    rawText: String,
+    pageNumber: Int,
+    theme: ReaderColors,
+    fontSize: Float,
+    fontFamily: FontFamily,
+    lineHeightMult: Float,
+    align: TextAlign
+) {
+    val clean = remember(rawText) { rawText.replace("**", "") }
+    val blocks = remember(clean) { clean.split(Regex("\n\\s*\n")).map { it.trim() }.filter { it.isNotEmpty() } }
+
+    Text(
+        "\u2014 $pageNumber \u2014",
+        fontSize = 11.sp,
+        color = theme.sub,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
+    )
+    blocks.forEach { b ->
+        when {
+            b.startsWith("# ") -> {
+                Text(
+                    b.removePrefix("# "),
+                    fontFamily = fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (fontSize + 5f).sp,
+                    lineHeight = ((fontSize + 5f) * 1.28f).sp,
+                    color = theme.fg,
+                    textAlign = align,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 14.dp)
                 )
             }
-            Row(Modifier.fillMaxWidth()) {
-                Text("Page ${cur + 1} of $count", fontSize = 12.sp, color = pal.mu, modifier = Modifier.weight(1f))
-                Text("${((cur + 1) * 100f / count).roundToInt()}%", fontSize = 12.sp, color = pal.mu)
+            b.startsWith("^ ") -> {
+                Text(
+                    b.removePrefix("^ "),
+                    fontFamily = fontFamily,
+                    fontSize = (fontSize - 3f).coerceAtLeast(11f).sp,
+                    lineHeight = ((fontSize - 3f).coerceAtLeast(11f) * 1.35f).sp,
+                    color = theme.sub,
+                    textAlign = align,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                )
+            }
+            else -> {
+                Text(
+                    b,
+                    fontFamily = fontFamily,
+                    fontSize = fontSize.sp,
+                    lineHeight = (fontSize * lineHeightMult).sp,
+                    color = theme.fg,
+                    textAlign = align,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp)
+                )
             }
         }
     }
 }
 
 @Composable
-private fun PageView(reader: PdfReader, i: Int, modifier: Modifier, scale: ContentScale) {
+private fun PdfReaderBody(
+    reader: PdfReader,
+    docId: String,
+    paged: Boolean,
+    initial: Int,
+    jumpTo: Int?,
+    onJumped: () -> Unit,
+    colorFilter: ColorFilter?,
+    onToggleHud: () -> Unit,
+    onPage: (Int) -> Unit
+) {
+    var cur by remember { mutableIntStateOf(initial) }
+    val report: (Int) -> Unit = { cur = it; onPage(it) }
+    LaunchedEffect(cur) {
+        delay(600)
+        Repo.setProgress(docId, (cur + 1f) / reader.count.coerceAtLeast(1))
+    }
+
+    if (paged) {
+        val ps = rememberPagerState(initialPage = initial) { reader.count }
+        LaunchedEffect(ps) { snapshotFlow { ps.currentPage }.collect { report(it) } }
+        LaunchedEffect(jumpTo) {
+            if (jumpTo != null) {
+                ps.scrollToPage(jumpTo.coerceIn(0, (reader.count - 1).coerceAtLeast(0)))
+                onJumped()
+            }
+        }
+        HorizontalPager(state = ps, modifier = Modifier.fillMaxSize()) { i ->
+            PageView(
+                reader, i,
+                Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onToggleHud() },
+                ContentScale.Fit,
+                colorFilter
+            )
+        }
+    } else {
+        val ls = rememberLazyListState(initialFirstVisibleItemIndex = initial)
+        LaunchedEffect(ls) { snapshotFlow { ls.firstVisibleItemIndex }.collect { report(it) } }
+        LaunchedEffect(jumpTo) {
+            if (jumpTo != null) {
+                ls.scrollToItem(jumpTo.coerceIn(0, (reader.count - 1).coerceAtLeast(0)))
+                onJumped()
+            }
+        }
+        LazyColumn(
+            state = ls,
+            contentPadding = PaddingValues(top = 56.dp, bottom = 140.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onToggleHud() }
+        ) {
+            items(reader.count) { i ->
+                PageView(reader, i, Modifier.fillMaxWidth().aspectRatio(reader.ratio(i)), ContentScale.FillWidth, colorFilter)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PageView(reader: PdfReader, i: Int, modifier: Modifier, scale: ContentScale, colorFilter: ColorFilter?) {
     val pal = LocalPal.current
     val bmp by produceState<Bitmap?>(null, reader, i) {
         value = try { reader.page(i) } catch (e: Exception) { null }
     }
     val b = bmp
-    if (b != null) Image(b.asImageBitmap(), null, modifier, contentScale = scale)
+    if (b != null) Image(b.asImageBitmap(), null, modifier, contentScale = scale, colorFilter = colorFilter)
     else Box(modifier.background(pal.sf))
 }

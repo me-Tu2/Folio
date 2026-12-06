@@ -50,7 +50,11 @@ data class Doc(
     val suggested: Mode,
     val outPath: String? = null,
     val lang: String? = null,
-    val progress: Float = 0f
+    val progress: Float = 0f,
+    val bookmarks: List<Int> = emptyList(),
+    val favorite: Boolean = false,
+    val lastOpened: Long = 0L,
+    val bookTextPath: String? = null
 )
 
 object Repo {
@@ -75,6 +79,29 @@ object Repo {
     var theme: String
         get() = prefs.getString("theme", "system") ?: "system"
         set(v) { prefs.edit().putString("theme", v).apply() }
+
+    // Live Reader preferences
+    var readerTheme: String
+        get() = prefs.getString("r_theme", "dark") ?: "dark"
+        set(v) { prefs.edit().putString("r_theme", v).apply() }
+    var readerFontSize: Float
+        get() = prefs.getFloat("r_fsize", 18f)
+        set(v) { prefs.edit().putFloat("r_fsize", v.coerceIn(13f, 30f)).apply() }
+    var readerFontFamily: String
+        get() = prefs.getString("r_ffam", "serif") ?: "serif"
+        set(v) { prefs.edit().putString("r_ffam", v).apply() }
+    var readerMargin: Int
+        get() = prefs.getInt("r_margin", 22)
+        set(v) { prefs.edit().putInt("r_margin", v.coerceIn(10, 44)).apply() }
+    var readerLineHeight: Float
+        get() = prefs.getFloat("r_lh", 1.55f)
+        set(v) { prefs.edit().putFloat("r_lh", v.coerceIn(1.2f, 2.1f)).apply() }
+    var readerAlign: String
+        get() = prefs.getString("r_align", "justify") ?: "justify"
+        set(v) { prefs.edit().putString("r_align", v).apply() }
+    var readerBrightness: Float
+        get() = prefs.getFloat("r_bright", -1f)
+        set(v) { prefs.edit().putFloat("r_bright", v).apply() }
 
     fun doc(id: String): Doc? = docs.value.firstOrNull { it.id == id }
 
@@ -114,6 +141,47 @@ object Repo {
         }
     }
 
+    fun loadBookPages(d: Doc, translated: Boolean): List<String> {
+        try {
+            if (translated && d.bookTextPath != null) {
+                val f = File(d.bookTextPath)
+                if (f.exists()) {
+                    val arr = JSONArray(f.readText())
+                    val list = (0 until arr.length()).map { arr.getString(it) }
+                    if (list.isNotEmpty()) return list
+                }
+            }
+            val targetPdf = if (translated && d.outPath != null && File(d.outPath).exists()) File(d.outPath) else File(d.src)
+            if (!targetPdf.exists()) return emptyList()
+            val cacheName = if (translated) "${d.id}_tr_cache.json" else "${d.id}_orig_cache.json"
+            val cacheFile = File(File(app.filesDir, "text").apply { mkdirs() }, cacheName)
+            if (cacheFile.exists() && cacheFile.lastModified() >= targetPdf.lastModified()) {
+                val arr = JSONArray(cacheFile.readText())
+                val list = (0 until arr.length()).map { arr.getString(it) }
+                if (list.isNotEmpty()) return list
+            }
+            val extracted = ArrayList<String>()
+            var totalChars = 0
+            PDDocument.load(targetPdf).use { pd ->
+                val st = PDFTextStripper().apply { setSortByPosition(true) }
+                for (i in 1..pd.numberOfPages) {
+                    st.setStartPage(i)
+                    st.setEndPage(i)
+                    val txt = st.getText(pd).trim()
+                    totalChars += txt.length
+                    extracted.add(txt)
+                }
+            }
+            if (extracted.isEmpty() || totalChars < extracted.size * 25) return emptyList()
+            val arr = JSONArray()
+            extracted.forEach { arr.put(it) }
+            cacheFile.writeText(arr.toString())
+            return extracted
+        } catch (e: Exception) {
+            return emptyList()
+        }
+    }
+
     @Synchronized
     fun update(f: (List<Doc>) -> List<Doc>) {
         val n = f(docs.value)
@@ -123,8 +191,13 @@ object Repo {
             a.put(JSONObject().apply {
                 put("id", d.id); put("title", d.title); put("pages", d.pages)
                 put("src", d.src); put("mode", d.suggested.name); put("progress", d.progress.toDouble())
+                put("fav", d.favorite); put("lastOpened", d.lastOpened)
+                val bms = JSONArray()
+                d.bookmarks.distinct().sorted().forEach { bms.put(it) }
+                put("bookmarks", bms)
                 if (d.outPath != null) put("out", d.outPath)
                 if (d.lang != null) put("lang", d.lang)
+                if (d.bookTextPath != null) put("bookText", d.bookTextPath)
             })
         }
         file.writeText(a.toString())
@@ -136,16 +209,47 @@ object Repo {
         update { l -> l.map { if (it.id == id) it.copy(progress = p.coerceIn(0f, 1f)) else it } }
     }
 
+    fun touchOpened(id: String) {
+        val now = System.currentTimeMillis()
+        update { l -> l.map { if (it.id == id) it.copy(lastOpened = now) else it } }
+    }
+
+    fun toggleFavorite(id: String) {
+        update { l -> l.map { if (it.id == id) it.copy(favorite = !it.favorite) else it } }
+    }
+
+    fun toggleBookmark(id: String, pageIndex: Int) {
+        update { l ->
+            l.map { d ->
+                if (d.id != id) d
+                else {
+                    val next = if (pageIndex in d.bookmarks) d.bookmarks - pageIndex else (d.bookmarks + pageIndex).sorted()
+                    d.copy(bookmarks = next)
+                }
+            }
+        }
+    }
+
     private fun load(): List<Doc> = try {
         val a = JSONArray(file.readText())
         (0 until a.length()).map {
             val o = a.getJSONObject(it)
+            val bms = ArrayList<Int>()
+            val ba = o.optJSONArray("bookmarks")
+            if (ba != null) for (j in 0 until ba.length()) bms.add(ba.getInt(j))
             Doc(
-                o.getString("id"), o.getString("title"), o.getInt("pages"), o.getString("src"),
-                Mode.valueOf(o.getString("mode")),
-                if (o.has("out")) o.getString("out") else null,
-                if (o.has("lang")) o.getString("lang") else null,
-                o.optDouble("progress", 0.0).toFloat()
+                id = o.getString("id"),
+                title = o.getString("title"),
+                pages = o.getInt("pages"),
+                src = o.getString("src"),
+                suggested = Mode.valueOf(o.getString("mode")),
+                outPath = if (o.has("out")) o.getString("out") else null,
+                lang = if (o.has("lang")) o.getString("lang") else null,
+                progress = o.optDouble("progress", 0.0).toFloat(),
+                bookmarks = bms.distinct().sorted(),
+                favorite = o.optBoolean("fav", false),
+                lastOpened = o.optLong("lastOpened", 0L),
+                bookTextPath = if (o.has("bookText")) o.getString("bookText") else null
             )
         }
     } catch (e: Exception) {
@@ -175,7 +279,14 @@ object Repo {
         } catch (e: Exception) {
             Mode.BOOK
         }
-        val doc = Doc(id, name.removeSuffix(".pdf").removeSuffix(".PDF"), pages, f.path, mode)
+        val doc = Doc(
+            id = id,
+            title = name.removeSuffix(".pdf").removeSuffix(".PDF"),
+            pages = pages,
+            src = f.path,
+            suggested = mode,
+            lastOpened = System.currentTimeMillis()
+        )
         ensureCover(doc)
         update { it + doc }
         return doc
@@ -186,6 +297,8 @@ object Repo {
         File(d.src).delete()
         coverFile(id).delete()
         d.outPath?.let { File(it).delete() }
+        d.bookTextPath?.let { File(it).delete() }
+        File(app.filesDir, "text").listFiles()?.filter { it.name.startsWith("${id}_") }?.forEach { it.delete() }
         File(app.filesDir, "jobs").listFiles()?.filter { it.name.startsWith("${id}_") }?.forEach { it.deleteRecursively() }
         update { l -> l.filter { it.id != id } }
     }

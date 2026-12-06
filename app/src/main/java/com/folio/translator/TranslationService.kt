@@ -83,11 +83,30 @@ class TranslationService : Service() {
                 val file = engine.run()
                 val name = safe(p.title) + "_" + safe(p.lang.label) + ".pdf"
                 saveToDownloads(applicationContext, file, name)
-                val keep = File(File(filesDir, "out").apply { mkdirs() }, "${p.docId}_${p.lang.code}.pdf")
+                val outDir = File(filesDir, "out").apply { mkdirs() }
+                val keep = File(outDir, "${p.docId}_${p.lang.code}.pdf")
                 file.copyTo(keep, true)
                 file.delete()
+
+                var savedBookText: String? = null
+                val txtCache = File(cacheDir, "out_${p.docId}.book.json")
+                if (txtCache.exists()) {
+                    val keepTxt = File(outDir, "${p.docId}_${p.lang.code}.book.json")
+                    txtCache.copyTo(keepTxt, true)
+                    txtCache.delete()
+                    savedBookText = keepTxt.path
+                }
+
                 Repo.update { l ->
-                    l.map { if (it.id == p.docId) it.copy(outPath = keep.path, lang = p.lang.label, progress = 0f) else it }
+                    l.map {
+                        if (it.id == p.docId) it.copy(
+                            outPath = keep.path,
+                            lang = p.lang.label,
+                            progress = 0f,
+                            bookTextPath = savedBookText ?: it.bookTextPath,
+                            lastOpened = System.currentTimeMillis()
+                        ) else it
+                    }
                 }
                 jobDir.deleteRecursively()
                 JobBus.state.value = JobState.Done(p, name)

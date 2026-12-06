@@ -405,6 +405,10 @@ class Engine(
     }
 
     private fun assembleBook(out: File) {
+        val jsonArr = JSONArray()
+        for (pg in p.from..p.to) jsonArr.put(pn(pg, ".txt").readText())
+        File(ctx.cacheDir, "out_${p.docId}.book.json").writeText(jsonArr.toString())
+
         val pdf = PdfDocument()
         val pw = 420
         val ph = 595

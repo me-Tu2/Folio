@@ -2,6 +2,7 @@ package com.folio.translator
 
 import android.app.Activity
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -10,6 +11,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,7 +24,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,7 +89,12 @@ private fun Shell(setTheme: (String) -> Unit) {
     }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var readerId by rememberSaveable { mutableStateOf<String?>(null) }
+    var hideNav by remember { mutableStateOf(false) }
     val form = remember { TForm() }
+
+    LaunchedEffect(tab) {
+        if (tab != 2) hideNav = false
+    }
 
     Box(Modifier.fillMaxSize().background(pal.bg)) {
         AnimatedContent(
@@ -102,32 +109,41 @@ private fun Shell(setTheme: (String) -> Unit) {
         ) { t ->
             when (t) {
                 0 -> LibraryScreen(
-                    onOpen = { readerId = it; tab = 2 },
+                    onOpen = { Repo.touchOpened(it); readerId = it; tab = 2 },
                     onTheme = { setTheme(if (pal.dark) "light" else "dark") }
                 )
-                1 -> TranslateScreen(form) { readerId = it; tab = 2 }
-                else -> ReaderScreen(readerId)
+                1 -> TranslateScreen(form) { Repo.touchOpened(it); readerId = it; tab = 2 }
+                else -> ReaderScreen(
+                    docId = readerId,
+                    onHudChange = { visible -> hideNav = !visible }
+                )
             }
         }
 
-        FloatingGlassNavBar(
-            tab = tab,
-            onSelect = { tab = it },
+        AnimatedVisibility(
+            visible = !hideNav,
+            enter = slideInVertically(spring(dampingRatio = 0.78f, stiffness = 360f)) { it * 2 } + fadeIn(),
+            exit = slideOutVertically(spring(stiffness = 380f)) { it * 2 } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
-        )
+        ) {
+            CompactGlassPillNav(
+                tab = tab,
+                onSelect = { tab = it }
+            )
+        }
     }
 }
 
 @Composable
-private fun FloatingGlassNavBar(tab: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+private fun CompactGlassPillNav(tab: Int, onSelect: (Int) -> Unit) {
     val pal = LocalPal.current
-    val glassFill = if (pal.dark) Color(0xD91A1A19) else Color(0xEBFFFFFF)
+    val glassFill = if (pal.dark) Color(0xCC191918) else Color(0xE8FFFFFF)
     val glassBorder = Brush.verticalGradient(
-        if (pal.dark) listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.04f))
-        else listOf(Color.White.copy(alpha = 0.92f), pal.bd)
+        if (pal.dark) listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.05f))
+        else listOf(Color.White.copy(alpha = 0.96f), pal.bd)
     )
-    val pillFill = if (pal.dark) pal.ac.copy(alpha = 0.16f) else pal.ac2
-    val pillBorder = pal.ac.copy(alpha = if (pal.dark) 0.28f else 0.22f)
+    val pillFill = if (pal.dark) pal.ac.copy(alpha = 0.18f) else pal.ac2
+    val pillBorder = pal.ac.copy(alpha = if (pal.dark) 0.34f else 0.26f)
     val items = listOf(
         "Library" to Icons.Outlined.LibraryBooks,
         "Translate" to Icons.Outlined.Translate,
@@ -135,12 +151,12 @@ private fun FloatingGlassNavBar(tab: Int, onSelect: (Int) -> Unit, modifier: Mod
     )
 
     Box(
-        modifier
-            .padding(horizontal = 24.dp, vertical = 14.dp)
-            .fillMaxWidth()
-            .height(62.dp)
+        Modifier
+            .padding(bottom = 14.dp)
+            .width(244.dp)
+            .height(52.dp)
             .shadow(
-                elevation = if (pal.dark) 18.dp else 12.dp,
+                elevation = if (pal.dark) 20.dp else 12.dp,
                 shape = CircleShape,
                 ambientColor = Color.Black.copy(alpha = 0.35f),
                 spotColor = Color.Black.copy(alpha = 0.45f)
@@ -148,13 +164,13 @@ private fun FloatingGlassNavBar(tab: Int, onSelect: (Int) -> Unit, modifier: Mod
             .clip(CircleShape)
             .background(glassFill)
             .border(1.dp, glassBorder, CircleShape)
-            .padding(5.dp)
+            .padding(4.dp)
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val tabW = maxWidth / items.size
             val offsetX by animateDpAsState(
                 targetValue = tabW * tab,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+                animationSpec = spring(dampingRatio = 0.70f, stiffness = 380f),
                 label = "pill"
             )
             Box(
@@ -170,8 +186,8 @@ private fun FloatingGlassNavBar(tab: Int, onSelect: (Int) -> Unit, modifier: Mod
                 items.forEachIndexed { i, (label, icon) ->
                     val sel = i == tab
                     val sc by animateFloatAsState(
-                        if (sel) 1.08f else 1f,
-                        spring(dampingRatio = 0.55f, stiffness = 340f),
+                        if (sel) 1.07f else 0.96f,
+                        spring(dampingRatio = 0.58f, stiffness = 360f),
                         label = "navSc"
                     )
                     val tint by animateColorAsState(
@@ -193,11 +209,12 @@ private fun FloatingGlassNavBar(tab: Int, onSelect: (Int) -> Unit, modifier: Mod
                     ) {
                         Icon(
                             icon, label, tint = tint,
-                            modifier = Modifier.size(21.dp).graphicsLayer { scaleX = sc; scaleY = sc }
+                            modifier = Modifier.size(19.dp).graphicsLayer { scaleX = sc; scaleY = sc }
                         )
                         Text(
                             label,
-                            fontSize = 11.sp,
+                            fontSize = 9.5.sp,
+                            lineHeight = 10.sp,
                             fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                             color = tint
                         )
